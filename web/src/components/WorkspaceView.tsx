@@ -637,12 +637,27 @@ function ServiceCard({
               <StatusBadge status={status} compact />
               {project.launchFrom === 'aggregator' ? (
                 <span
-                  title="当前已切换为从聚合根启动"
+                  title={
+                    project.launchFromOverride === 'aggregator'
+                      ? '已手动固定为从聚合根启动'
+                      : '已自动/按工作区策略从聚合根启动（加载共享 bootstrap.yaml）'
+                  }
                   className="inline-flex items-center gap-0.5 rounded bg-indigo-500/12 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-400"
                 >
                   <GitFork className="h-2.5 w-2.5" /> 聚合根
                 </span>
               ) : null}
+              {Object.entries(project.effectiveToolVersions ?? {})
+                .filter(([tool]) => (project.kind === 'java' ? ['java', 'maven', 'gradle'].includes(tool) : ['node', 'bun', 'pnpm'].includes(tool)))
+                .map(([tool, ver]) => (
+                  <span
+                    key={tool}
+                    title={`运行依赖版本覆盖：${tool} = ${ver}`}
+                    className="rounded bg-sky-500/12 px-1.5 py-0.5 font-mono-code text-[10px] font-medium text-sky-700 dark:text-sky-300"
+                  >
+                    {tool}@{ver.startsWith('custom:') ? '自定义' : ver.length > 16 ? `${ver.slice(0, 14)}…` : ver}
+                  </span>
+                ))}
               {Object.keys(project.env ?? {}).length > 0 || project.envFile ? (
                 <span
                   title={`已配置环境变量${project.envFile ? `（${project.envFile}）` : ''}：${Object.keys(project.env ?? {}).join(', ') || '仅 envFile'}`}

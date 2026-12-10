@@ -4,7 +4,58 @@ export type ProjectRole = 'service' | 'library' | 'aggregator' | 'monorepo' | 'b
 export type TaskMode = 'service' | 'oneshot'
 export type RunStatus = 'idle' | 'starting' | 'running' | 'stopping' | 'stopped' | 'exited' | 'failed'
 export type LaunchFrom = 'project' | 'aggregator'
+export type WorkspaceLaunchStrategy = 'auto' | LaunchFrom
 export type PackageManagerId = 'bun' | 'pnpm' | 'npm' | 'yarn'
+export type RuntimeToolId = 'java' | 'node' | 'bun' | 'pnpm' | 'maven' | 'gradle'
+export type RuntimeSource =
+  | 'custom'
+  | 'system'
+  | 'sdkman'
+  | 'nvm'
+  | 'fnm'
+  | 'volta'
+  | 'jenv'
+  | 'asdf'
+  | 'mise'
+
+export interface WorkspaceDefaults {
+  launchFrom?: WorkspaceLaunchStrategy
+  manager?: PackageManagerId
+  envFile?: string
+  env?: Record<string, string>
+  toolVersions?: Record<string, string>
+}
+
+export interface CustomRuntimeRecord {
+  id: string
+  tool: RuntimeToolId
+  label: string
+  version: string
+  homePath: string
+  binDir: string
+  addedAt: number
+}
+
+export interface RuntimeEntry {
+  id: string
+  tool: RuntimeToolId
+  label: string
+  version: string
+  homePath: string
+  binDir: string
+  executablePath: string
+  source: RuntimeSource
+  active?: boolean
+}
+
+export interface RuntimeOverview {
+  supportedTools: RuntimeToolId[]
+  tools: Record<RuntimeToolId, RuntimeEntry[]>
+  custom: CustomRuntimeRecord[]
+  defaults: Record<string, string>
+  miseAvailable: boolean
+  miseVersion: string | null
+}
 
 export interface PortOwnerInfo {
   port: number
@@ -21,6 +72,7 @@ export interface WorkspaceRecord {
   addedAt: number
   lastAccessedAt: number
   scanDepth?: number
+  defaults?: WorkspaceDefaults
 }
 
 export interface ProjectTask {
@@ -86,9 +138,12 @@ export interface ProjectDescriptor {
   manager: PackageManagerId | null
   workingDirectory: string | null
   launchFrom: LaunchFrom
+  launchFromOverride: LaunchFrom | null
   launchCwd: string
   envFile: string | null
   env: Record<string, string>
+  toolVersions: Record<string, string>
+  effectiveToolVersions: Record<string, string>
   serviceTaskCount: number
   ready: boolean
   missingCommand: string | null
@@ -150,8 +205,10 @@ export interface FullStateSnapshot {
   workspace: {
     root: string
     name: string
+    pinned: boolean
     scannedAt: number
     depth: number
+    defaults: WorkspaceDefaults
     projects: ProjectDescriptor[]
     orchestrations: OrchestrationView[]
   } | null

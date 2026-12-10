@@ -14,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Settings2,
   Sun,
   TerminalSquare,
   Trash2,
@@ -27,6 +28,7 @@ import { LogDrawer } from './components/LogDrawer'
 import { OverviewView } from './components/OverviewView'
 import { ProjectSettingsModal } from './components/ProjectSettingsModal'
 import { ToolsView } from './components/ToolsView'
+import { WorkspaceSettingsModal } from './components/WorkspaceSettingsModal'
 import { WorkspaceView } from './components/WorkspaceView'
 import {
   api,
@@ -77,6 +79,7 @@ export function App() {
 
   // 弹窗与窄屏侧边栏抽屉状态
   const [settingsProject, setSettingsProject] = useState<ProjectDescriptor | null>(null)
+  const [workspaceSettingsOpen, setWorkspaceSettingsOpen] = useState(false)
   const [addingWs, setAddingWs] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(false)
@@ -552,7 +555,7 @@ export function App() {
               setSidebarOpen(false)
             }}
             icon={<Wrench className="h-4 w-4" />}
-            label="mise 工具链"
+            label="运行环境管理"
           />
         </nav>
 
@@ -706,7 +709,7 @@ export function App() {
                 {view === 'overview'
                   ? '全局运行概览'
                   : view === 'tools'
-                    ? 'mise 工具链'
+                    ? '运行环境管理'
                     : activeWorkspace?.name ?? '工作区'}
               </h1>
               {view === 'workspace' && activeWorkspace ? (
@@ -735,6 +738,16 @@ export function App() {
               >
                 {toast.text}
               </span>
+            ) : null}
+            {view === 'workspace' && activeWorkspace ? (
+              <button
+                onClick={() => setWorkspaceSettingsOpen(true)}
+                title="工作区设置（批量默认策略、运行依赖版本与共享环境变量）"
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              >
+                <Settings2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">工作区设置</span>
+              </button>
             ) : null}
             <button
               onClick={() => void fetchState({ refresh: true })}
@@ -866,12 +879,48 @@ export function App() {
           project={settingsProject}
           saving={busy === `settings:${settingsProject.id}`}
           onClose={() => setSettingsProject(null)}
+          onNotify={notify}
           onSave={async (patch) => {
             setBusy(`settings:${settingsProject.id}`)
             try {
               await api.saveProjectSettings(activeWorkspace.root, settingsProject.id, patch)
               notify(`已保存 ${settingsProject.name} 的启动设置`, 'success')
               setSettingsProject(null)
+              await fetchState({ root: activeWorkspace.root, refresh: true })
+            } catch (err) {
+              notify(err instanceof Error ? err.message : String(err), 'error')
+            } finally {
+              setBusy(null)
+            }
+          }}
+        />
+      ) : null}
+
+      {/* 工作区批量设置弹窗 */}
+      {workspaceSettingsOpen && activeWorkspace !== null ? (
+        <WorkspaceSettingsModal
+          workspace={activeWorkspace}
+          saving={busy === `ws-settings:${activeWorkspace.root}`}
+          onClose={() => setWorkspaceSettingsOpen(false)}
+          onNotify={notify}
+          onSave={async (patch) => {
+            setBusy(`ws-settings:${activeWorkspace.root}`)
+            try {
+              await api.updateWorkspace(activeWorkspace.root, patch)
+              notify(`已保存工作区「${patch.name}」的批量默认设置`, 'success')
+              setWorkspaceSettingsOpen(false)
+              await fetchState({ root: activeWorkspace.root, refresh: true })
+            } catch (err) {
+              notify(err instanceof Error ? err.message : String(err), 'error')
+            } finally {
+              setBusy(null)
+            }
+          }}
+          onResetAllProjects={async () => {
+            setBusy(`ws-settings:${activeWorkspace.root}`)
+            try {
+              const res = await api.resetWorkspaceProjectSettings(activeWorkspace.root)
+              notify(`已清空 ${res.cleared} 个项目的独立覆盖，全部恢复继承工作区默认`, 'success')
               await fetchState({ root: activeWorkspace.root, refresh: true })
             } catch (err) {
               notify(err instanceof Error ? err.message : String(err), 'error')

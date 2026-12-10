@@ -2,6 +2,7 @@
 
 import type {
   AuthStatus,
+  CustomRuntimeRecord,
   FullStateSnapshot,
   LaunchFrom,
   LogChunk,
@@ -9,6 +10,8 @@ import type {
   PackageManagerId,
   PrunEvent,
   RunSnapshot,
+  RuntimeOverview,
+  WorkspaceLaunchStrategy,
   WorkspaceRecord,
 } from '../types'
 
@@ -142,8 +145,26 @@ export const api = {
     return request('POST', '/api/workspaces', { root, name })
   },
 
-  updateWorkspace(root: string, patch: { name?: string; pinned?: boolean; scanDepth?: number | null }): Promise<{ workspaces: WorkspaceRecord[] }> {
+  updateWorkspace(
+    root: string,
+    patch: {
+      name?: string
+      pinned?: boolean
+      scanDepth?: number | null
+      defaults?: {
+        launchFrom?: WorkspaceLaunchStrategy | null
+        manager?: PackageManagerId | null
+        envFile?: string | null
+        env?: Record<string, string> | null
+        toolVersions?: Record<string, string> | null
+      } | null
+    },
+  ): Promise<{ workspaces: WorkspaceRecord[] }> {
     return request('PATCH', '/api/workspaces', { root, ...patch })
+  },
+
+  resetWorkspaceProjectSettings(root: string): Promise<{ ok: boolean; root: string; cleared: number }> {
+    return request('POST', '/api/workspaces/reset-projects', { root })
   },
 
   removeWorkspace(root: string): Promise<{ workspaces: WorkspaceRecord[] }> {
@@ -210,6 +231,7 @@ export const api = {
       launchFrom?: LaunchFrom | null
       envFile?: string | null
       env?: Record<string, string> | null
+      toolVersions?: Record<string, string> | null
     },
   ): Promise<{ ok: boolean }> {
     return request('POST', '/api/projects/settings', { root, projectId, ...patch })
@@ -245,6 +267,30 @@ export const api = {
 
   stopOrchestration(root: string, id: string): Promise<{ stopped: RunSnapshot[] }> {
     return request('POST', '/api/orchestrations/stop', { root, id })
+  },
+
+  getRuntimes(refresh = false): Promise<RuntimeOverview> {
+    return request('GET', `/api/runtimes${refresh ? '?refresh=1' : ''}`)
+  },
+
+  addCustomRuntime(input: {
+    tool: string
+    path: string
+    label?: string
+  }): Promise<{ record: CustomRuntimeRecord; overview: RuntimeOverview }> {
+    return request('POST', '/api/runtimes/custom', input)
+  },
+
+  removeCustomRuntime(id: string): Promise<{ ok: boolean; overview: RuntimeOverview }> {
+    return request('DELETE', '/api/runtimes/custom', { id })
+  },
+
+  setPrunDefaultRuntime(tool: string, spec: string | null): Promise<{ ok: boolean; overview: RuntimeOverview }> {
+    return request('POST', '/api/runtimes/default', { tool, spec })
+  },
+
+  installRuntimeVersion(tool: string, version: string): Promise<{ ok: boolean; overview: RuntimeOverview }> {
+    return request('POST', '/api/runtimes/install', { tool, version })
   },
 
   getMiseTools(dir: string, refresh = false): Promise<MiseOverview> {

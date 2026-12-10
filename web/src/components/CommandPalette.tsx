@@ -55,8 +55,8 @@ export function CommandPalette({
       {
         id: 'nav-tools',
         group: '导航',
-        title: 'mise 工具链管理',
-        subtitle: '切换全局或项目/子目录语言版本',
+        title: '运行环境管理',
+        subtitle: '管理自定义 JDK/Node 路径、全来源已装版本、prun 默认与 mise',
         icon: <Wrench className="h-4 w-4 text-amber-500" />,
         action: () => onNavigate('tools'),
       },

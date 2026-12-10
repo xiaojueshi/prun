@@ -1,5 +1,7 @@
 import {
   ClipboardPaste,
+  Cpu,
+  Download,
   Eye,
   EyeOff,
   FileCode2,
@@ -10,8 +12,9 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { useState } from 'react'
-import type { LaunchFrom, PackageManagerId, ProjectDescriptor } from '../types'
+import { useEffect, useState } from 'react'
+import { api } from '../lib/api'
+import type { LaunchFrom, PackageManagerId, ProjectDescriptor, RuntimeEntry, RuntimeOverview, RuntimeToolId } from '../types'
 
 interface EnvRow {
   id: number
@@ -58,7 +61,37 @@ interface ProjectSettingsModalProps {
     launchFrom: LaunchFrom | null
     envFile: string | null
     env: Record<string, string> | null
+    toolVersions: Record<string, string> | null
   }) => Promise<void>
+  onNotify?: (text: string, tone?: 'success' | 'error' | 'info') => void
+}
+
+const SOURCE_LABELS: Record<string, string> = {
+  custom: '自定义',
+  system: '系统',
+  sdkman: 'sdkman',
+  nvm: 'nvm',
+  fnm: 'fnm',
+  volta: 'volta',
+  jenv: 'jenv',
+  asdf: 'asdf',
+  mise: 'mise',
+}
+
+function isSpecInstalledLocally(entries: readonly RuntimeEntry[], spec: string): boolean {
+  const trimmed = spec.trim()
+  if (!trimmed) return true
+  if (trimmed.startsWith('/') || trimmed.startsWith('~/') || /^[A-Za-z]:[\\/]/.test(trimmed)) return true
+  const lower = trimmed.toLowerCase().replace(/^v(?=\d)/, '')
+  return entries.some((e) => {
+    if (e.id === trimmed) return true
+    const v = e.version.toLowerCase().replace(/^v(?=\d)/, '')
+    const l = e.label.toLowerCase()
+    if (v === lower || l === lower) return true
+    if (v.startsWith(`${lower}.`) || v.startsWith(`${lower}_`) || v.startsWith(`${lower}+`) || v.startsWith(`${lower}-`)) return true
+    if (lower === '8' && (v.startsWith('1.8.') || v === '1.8')) return true
+    return false
+  })
 }
 
 export function ProjectSettingsModal({
@@ -66,13 +99,19 @@ export function ProjectSettingsModal({
   saving,
   onClose,
   onSave,
+  onNotify,
 }: ProjectSettingsModalProps) {
   const [defaultTaskId, setDefaultTaskId] = useState(project.defaultTaskId ?? '')
   const [customCommand, setCustomCommand] = useState(project.customCommand ?? '')
   const [manager, setManager] = useState<string>(project.manager ?? '')
   const [workingDirectory, setWorkingDirectory] = useState(project.workingDirectory ?? '')
-  const [launchFrom, setLaunchFrom] = useState<LaunchFrom>(project.launchFrom)
+  const [launchFromOverride, setLaunchFromOverride] = useState<'' | LaunchFrom>(project.launchFromOverride ?? '')
   const [envFile, setEnvFile] = useState(project.envFile ?? '')
+  const [toolVersions, setToolVersions] = useState<Record<string, string>>(() => ({
+    ...(project.toolVersions ?? {}),
+  }))
+  const [runtimes, setRuntimes] = useState<RuntimeOverview | null>(null)
+  const [installingTool, setInstallingTool] = useState<string | null>(null)
   const [envRows, setEnvRows] = useState<EnvRow[]>(() =>
     Object.entries(project.env ?? {}).map(([key, value], idx) => ({ id: idx + 1, key, value })),
   )
@@ -81,9 +120,27 @@ export function ProjectSettingsModal({
   const [pasteText, setPasteText] = useState('')
   const [nextRowId, setNextRowId] = useState(() => Object.keys(project.env ?? {}).length + 10)
 
+  useEffect(() => {
+    void api.getRuntimes().then(setRuntimes).catch(() => undefined)
+  }, [])
+
   const canLaunchFromAggregator = project.meta?.canLaunchFromAggregator === true
   const aggregatorDir = typeof project.meta?.aggregatorDir === 'string' ? project.meta.aggregatorDir : null
   const hasBootstrap = project.meta?.aggregatorHasBootstrapYaml === true
+  const autoInferredAggregator = project.meta?.autoInferredAggregator === true
+
+  const relevantRuntimeTools: ReadonlyArray<{ id: RuntimeToolId; label: string; placeholder: string }> =
+    project.kind === 'java'
+      ? [
+          { id: 'java', label: 'Java (JDK)', placeholder: '如 8 / 17 / 21 或本地 JDK 路径' },
+          { id: 'maven', label: 'Maven', placeholder: '如 3.9.16 或本地路径' },
+          { id: 'gradle', label: 'Gradle', placeholder: '如 8.10 或本地路径' },
+        ]
+      : [
+          { id: 'node', label: 'Node.js', placeholder: '如 18 / 20 / 22 或本地路径' },
+          { id: 'bun', label: 'Bun', placeholder: '如 1.4.5 或本地路径' },
+          { id: 'pnpm', label: 'pnpm', placeholder: '如 10 / 12 或本地路径' },
+        ]
 
   const addEnvRow = () => {
     const id = nextRowId
@@ -129,14 +186,28 @@ export function ProjectSettingsModal({
     setPasteOpen(false)
   }
 
+  const handleInstallRuntime = async (tool: RuntimeToolId, version: string) => {
+    setInstallingTool(tool)
+    try {
+      const res = await api.installRuntimeVersion(tool, version)
+      setRuntimes(res.overview)
+      onNotify?.(`已通过 mise 安装 ${tool}@${version}`, 'success')
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : String(err), 'error')
+    } finally {
+      setInstallingTool(null)
+    }
+  }
+
   const handleReset = () => {
     setDefaultTaskId('')
     setCustomCommand('')
     setManager('')
     setWorkingDirectory('')
-    setLaunchFrom('project')
+    setLaunchFromOverride('')
     setEnvFile('')
     setEnvRows([])
+    setToolVersions({})
   }
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -146,14 +217,19 @@ export function ProjectSettingsModal({
       const k = row.key.trim()
       if (k.length > 0) envMap[k] = row.value
     }
+    const cleanVersions: Record<string, string> = {}
+    for (const [k, v] of Object.entries(toolVersions)) {
+      if (v.trim().length > 0) cleanVersions[k] = v.trim()
+    }
     await onSave({
       defaultTaskId: defaultTaskId.trim() || null,
       customCommand: customCommand.trim() || null,
       manager: project.kind === 'frontend' && manager ? (manager as PackageManagerId) : null,
       workingDirectory: workingDirectory.trim() || null,
-      launchFrom: project.toolchainId === 'maven' ? launchFrom : null,
+      launchFrom: project.toolchainId === 'maven' ? (launchFromOverride || null) : null,
       envFile: envFile.trim() || null,
       env: Object.keys(envMap).length > 0 ? envMap : null,
+      toolVersions: Object.keys(cleanVersions).length > 0 ? cleanVersions : null,
     })
   }
 
@@ -186,49 +262,112 @@ export function ProjectSettingsModal({
         </div>
 
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4 text-sm sm:px-5">
-          {/* Maven 多模块一键切换「从聚合根启动」 */}
+          {/* Maven 多模块启动位置（支持跟随工作区/自动推断、从聚合根或从模块目录） */}
           {canLaunchFromAggregator ? (
-            <div className="overflow-hidden rounded-lg border border-indigo-500/30 bg-indigo-500/5 p-3">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300">
-                    <GitFork className="h-3.5 w-3.5 shrink-0" />
-                    <span>Maven 多模块启动位置</span>
-                  </div>
-                  <p className="break-words text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
-                    默认在模块自身目录启动；检测到聚合根存在
-                    {hasBootstrap ? ' bootstrap.yaml / mvnw' : ' mvnw'}
-                    ，开启后将自动从聚合根执行{' '}
-                    <code className="break-all font-mono-code text-[11px]">-pl</code> 并注入{' '}
-                    <code className="break-all font-mono-code text-[11px]">
-                      -Dspring-boot.run.workingDirectory
-                    </code>
-                    。
-                  </p>
-                  {aggregatorDir ? (
-                    <p className="break-all font-mono-code text-[11px] leading-relaxed text-zinc-500">
-                      聚合根：{aggregatorDir}
-                    </p>
-                  ) : null}
+            <div className="space-y-2 overflow-hidden rounded-lg border border-indigo-500/30 bg-indigo-500/5 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300">
+                  <GitFork className="h-3.5 w-3.5 shrink-0" />
+                  <span>Maven 多模块启动位置</span>
                 </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={launchFrom === 'aggregator'}
-                  onClick={() => setLaunchFrom((v) => (v === 'aggregator' ? 'project' : 'aggregator'))}
-                  className={`relative mt-0.5 h-5 w-9 shrink-0 cursor-pointer rounded-full transition ${
-                    launchFrom === 'aggregator' ? 'bg-indigo-600' : 'bg-zinc-300 dark:bg-zinc-700'
-                  }`}
-                >
-                  <span
-                    className={`absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${
-                      launchFrom === 'aggregator' ? 'translate-x-4' : ''
-                    }`}
-                  />
-                </button>
+                <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+                  当前生效：{project.launchFrom === 'aggregator' ? '聚合根' : '模块自身目录'}
+                </span>
               </div>
+              <select
+                value={launchFromOverride}
+                onChange={(e) => setLaunchFromOverride(e.target.value as '' | LaunchFrom)}
+                className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+              >
+                <option value="">
+                  跟随工作区默认 / 自动识别（当前推断：{autoInferredAggregator ? '从聚合根启动' : '从模块目录启动'}）
+                </option>
+                <option value="aggregator">固定：从聚合根启动（-pl + -Dspring-boot.run.workingDirectory）</option>
+                <option value="project">固定：从模块自身目录启动</option>
+              </select>
+              <p className="break-words text-[11px] leading-relaxed text-zinc-600 dark:text-zinc-400">
+                {hasBootstrap
+                  ? '检测到聚合根存在 bootstrap.yaml，未单独固定时将自动从聚合根启动以加载共享配置。'
+                  : '检测到聚合根存在 mvnw，可按需切为从聚合根启动。'}
+              </p>
+              {aggregatorDir ? (
+                <p className="break-all font-mono-code text-[11px] leading-relaxed text-zinc-500">
+                  聚合根：{aggregatorDir}
+                </p>
+              ) : null}
             </div>
           ) : null}
+
+          {/* 项目级运行依赖版本覆盖（如 Java 8 vs Java 21 / Node 18 vs 20） */}
+          <div className="space-y-2 rounded-lg border border-zinc-200 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <span className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                <Cpu className="h-3.5 w-3.5 text-amber-500" />
+                运行依赖版本覆盖
+              </span>
+              <span className="text-[11px] text-zinc-500">
+                支持选已装版本、手输版本号或本地目录路径（不修改仓库 mise.toml）
+              </span>
+            </div>
+            <div className="space-y-2">
+              {relevantRuntimeTools.map((tool) => {
+                const value = toolVersions[tool.id] ?? ''
+                const inherited = project.effectiveToolVersions?.[tool.id]
+                const entries = runtimes?.tools[tool.id] ?? []
+                const missingLocally = value.trim().length > 0 && !isSpecInstalledLocally(entries, value)
+                const datalistId = `proj-rt-${tool.id}`
+                return (
+                  <div key={tool.id} className="space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-medium text-zinc-700 dark:text-zinc-300">{tool.label}</span>
+                      {inherited && !value ? (
+                        <span className="font-mono-code text-[10px] text-zinc-400">
+                          当前继承：{inherited}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        list={datalistId}
+                        value={value}
+                        onChange={(e) => setToolVersions((prev) => ({ ...prev, [tool.id]: e.target.value }))}
+                        placeholder={inherited ? `留空继承：${inherited}` : tool.placeholder}
+                        className="min-w-0 flex-1 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 font-mono-code text-xs text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+                      />
+                      <datalist id={datalistId}>
+                        {entries.map((entry) => (
+                          <option
+                            key={entry.id}
+                            value={entry.source === 'custom' ? entry.id : entry.version}
+                          >
+                            {entry.label} ({entry.version} · {SOURCE_LABELS[entry.source] ?? entry.source})
+                          </option>
+                        ))}
+                      </datalist>
+                      {missingLocally && runtimes?.miseAvailable ? (
+                        <button
+                          type="button"
+                          disabled={installingTool === tool.id}
+                          onClick={() => void handleInstallRuntime(tool.id, value.trim())}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-md bg-amber-500/15 px-2 py-1.5 text-[11px] font-medium text-amber-700 hover:bg-amber-500/25 disabled:opacity-50 dark:text-amber-300"
+                        >
+                          <Download className="h-3 w-3" />
+                          {installingTool === tool.id ? '安装中…' : '提前安装'}
+                        </button>
+                      ) : null}
+                    </div>
+                    {missingLocally ? (
+                      <p className="text-[10px] text-amber-600 dark:text-amber-400">
+                        {runtimes?.miseAvailable
+                          ? '本机尚未安装该版本，可点右侧提前安装，或启动服务时自动通过 mise 安装。'
+                          : '本机未检测到该版本且未安装 mise，请改选已装版本、填写本地目录路径，或先在「运行环境管理」中登记。'}
+                      </p>
+                    ) : null}
+                  </div>
+                )
+              })}
+            </div>
+          </div>
 
           <label className="block space-y-1.5">
             <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">默认启动任务</span>
