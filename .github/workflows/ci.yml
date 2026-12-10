@@ -28,13 +28,18 @@ jobs:
           bun install --frozen-lockfile --registry=https://registry.npmjs.org
           bun install --cwd web --frozen-lockfile --registry=https://registry.npmjs.org
 
+      - name: Build Web UI & embed assets
+        run: |
+          bun run build:ui
+          bun run embed:ui
+
       - name: Typecheck backend & frontend
         run: |
           bun run typecheck
           bun run typecheck:web
 
       - name: Build single-file binary
-        run: bun run build
+        run: bun run build:bin
 
       - name: Run full test suite
         run: bun test
