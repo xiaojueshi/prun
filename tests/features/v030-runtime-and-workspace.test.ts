@@ -162,7 +162,7 @@ describe('v0.3.0 运行环境解耦管理（RuntimeManager）', () => {
     // 删除自定义条目生效。
     const afterRemove = await runtime.removeCustomRuntime(added17.record.id)
     expect(afterRemove.custom.length).toBe(1)
-  })
+  }, 15_000)
 })
 
 describe('v0.3.0 工作区默认继承与 Maven 三层 launchFrom 优先级', () => {

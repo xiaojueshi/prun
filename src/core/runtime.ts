@@ -346,8 +346,8 @@ export class RuntimeManager {
       : [...current.custom, record]
 
     await this.saveConfig({ version: 1, custom: nextCustom, defaults: current.defaults })
-    this.invalidate()
-    return { record, overview: await this.getOverview({ refresh: true }) }
+    this.overviewCache = null
+    return { record, overview: await this.getOverview() }
   }
 
   /**
@@ -365,8 +365,8 @@ export class RuntimeManager {
       if (spec === trimmed) delete nextDefaults[tool]
     }
     await this.saveConfig({ version: 1, custom: nextCustom, defaults: nextDefaults })
-    this.invalidate()
-    return this.getOverview({ refresh: true })
+    this.overviewCache = null
+    return this.getOverview()
   }
 
   /**
@@ -393,8 +393,8 @@ export class RuntimeManager {
       nextDefaults[toolId] = cleaned
     }
     await this.saveConfig({ version: 1, custom: current.custom, defaults: nextDefaults })
-    this.invalidate()
-    return this.getOverview({ refresh: true })
+    this.overviewCache = null
+    return this.getOverview()
   }
 
   /**
@@ -844,15 +844,32 @@ export class RuntimeManager {
         if (typeof v === 'string') env[k] = v
       }
       if (spec.homeEnvVar !== undefined) env[spec.homeEnvVar] = homePath
-      const proc = Bun.spawnSync([executablePath, ...spec.versionArgs], {
+      // 使用异步 Bun.spawn 真正并发探测并加超时保护，绝不阻塞 Daemon 主事件循环。
+      const proc = Bun.spawn([executablePath, ...spec.versionArgs], {
         cwd: os.tmpdir(),
         stdout: 'pipe',
         stderr: 'pipe',
         env,
       })
-      const output = `${proc.stdout.toString('utf8')}\n${proc.stderr.toString('utf8')}`
-      const parsed = extractVersionNumber(tool, output)
-      if (parsed !== null) return parsed
+      const timer = setTimeout(() => {
+        try {
+          proc.kill()
+        } catch {
+          // 忽略已退出进程。
+        }
+      }, 4_000)
+      try {
+        const [stdout, stderr] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+        ])
+        await proc.exited
+        const output = `${stdout}\n${stderr}`
+        const parsed = extractVersionNumber(tool, output)
+        if (parsed !== null) return parsed
+      } finally {
+        clearTimeout(timer)
+      }
     } catch {
       // 回退到目录名推断。
     }
