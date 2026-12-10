@@ -56,7 +56,7 @@ describe('Core 引擎：工具链、扫描、日志、运行器与编排', () =>
     expect(classifyMiseConfigScope(projDir, null)).toBeNull()
   })
 
-  test('Maven 多模块微服务默认以模块自身目录为 cwd，并支持一键切换从聚合根启动', async () => {
+  test('Maven 多模块微服务支持 bootstrap.yaml 智能聚合根推断与显式切换', async () => {
     const home = await createTempDir('prun-home-mvn-')
     const ws = await createTempDir('prun-ws-mvn-')
 
@@ -70,6 +70,7 @@ describe('Core 引擎：工具链、扫描、日志、运行器与编排', () =>
         <modules>
           <module>common-lib</module>
           <module>services/order/order-service</module>
+          <module>services/self-config-service</module>
         </modules>
       </project>`,
       'utf8',
@@ -99,6 +100,20 @@ describe('Core 引擎：工具链、扫描、日志、运行器与编排', () =>
       'utf8',
     )
 
+    // 另一个子模块自带 src/main/resources/bootstrap.yml：应保持以模块自身目录为默认 cwd。
+    const selfCfgDir = join(ws, 'services', 'self-config-service')
+    await mkdir(join(selfCfgDir, 'src', 'main', 'resources'), { recursive: true })
+    await writeFile(join(selfCfgDir, 'src', 'main', 'resources', 'bootstrap.yml'), 'spring:\n  application:\n    name: self\n', 'utf8')
+    await writeFile(
+      join(selfCfgDir, 'pom.xml'),
+      `<project>
+        <parent><artifactId>cloud-parent</artifactId></parent>
+        <artifactId>self-config-service</artifactId>
+        <build><plugins><plugin><artifactId>spring-boot-maven-plugin</artifactId></plugin></plugins></build>
+      </project>`,
+      'utf8',
+    )
+
     const core = new PrunCore({ prunHome: home })
     coresToShutdown.push(core)
 
@@ -107,26 +122,19 @@ describe('Core 引擎：工具链、扫描、日志、运行器与编排', () =>
     const agg = scan.projects.find((p) => p.name === 'cloud-parent')
     const lib = scan.projects.find((p) => p.name === 'common-lib')
     const svc = scan.projects.find((p) => p.name === 'order-service')
+    const selfSvc = scan.projects.find((p) => p.name === 'self-config-service')
 
     expect(agg?.role).toBe('aggregator')
     expect(lib?.role).toBe('library')
     expect(svc?.role).toBe('service')
-    // 默认一律以模块自身目录为 cwd，同时向上复用聚合根 mvnw（无执行位时前缀为 sh）。
-    expect(svc!.launchFrom).toBe('project')
-    expect(svc!.launchCwd).toBe(orderDir)
-    expect(svc!.meta.canLaunchFromAggregator).toBe(true)
-    const runTask = svc!.tasks.find((t) => t.id === 'run')!
-    expect(runTask.cwd).toBe(orderDir)
-    expect(runTask.argv).toEqual(['sh', join(ws, 'mvnw'), 'spring-boot:run'])
+    expect(selfSvc?.role).toBe('service')
 
-    // 一键切换为「从聚合根启动」：cwd 切到聚合根，并自动带 -pl 与 -Dspring-boot.run.workingDirectory。
-    await core.store.saveProjectSetting(ws, svc!.id, { launchFrom: 'aggregator' })
-    core.scanner.invalidate(ws)
-    const scanAgg = await core.scanner.scan(ws, { refresh: true, scanDepth: 2 })
-    const svcAgg = scanAgg.projects.find((p) => p.name === 'order-service')!
-    expect(svcAgg.launchFrom).toBe('aggregator')
-    expect(svcAgg.launchCwd).toBe(ws)
-    const aggRunTask = svcAgg.tasks.find((t) => t.id === 'run')!
+    // 聚合根有 bootstrap.yaml 且 order-service 无自身 bootstrap.* -> 智能默认从聚合根启动。
+    expect(svc!.launchFrom).toBe('aggregator')
+    expect(svc!.launchCwd).toBe(ws)
+    expect(svc!.meta.canLaunchFromAggregator).toBe(true)
+    expect(svc!.meta.autoInferredAggregator).toBe(true)
+    const aggRunTask = svc!.tasks.find((t) => t.id === 'run')!
     expect(aggRunTask.cwd).toBe(ws)
     expect(aggRunTask.argv).toEqual([
       'sh',
@@ -136,6 +144,23 @@ describe('Core 引擎：工具链、扫描、日志、运行器与编排', () =>
       `-Dspring-boot.run.workingDirectory=${ws}`,
       'spring-boot:run',
     ])
+
+    // self-config-service 自带 src/main/resources/bootstrap.yml -> 保持模块自身目录 cwd，向上复用 mvnw。
+    expect(selfSvc!.launchFrom).toBe('project')
+    expect(selfSvc!.launchCwd).toBe(selfCfgDir)
+    expect(selfSvc!.meta.autoInferredAggregator).toBe(false)
+    expect(selfSvc!.tasks.find((t) => t.id === 'run')?.argv).toEqual(['sh', join(ws, 'mvnw'), 'spring-boot:run'])
+
+    // 显式切回「始终从模块自身目录启动」：cwd 回到模块目录，向上复用聚合根 mvnw。
+    await core.store.saveProjectSetting(ws, svc!.id, { launchFrom: 'project' })
+    core.scanner.invalidate(ws)
+    const scanProj = await core.scanner.scan(ws, { refresh: true, scanDepth: 2 })
+    const svcProj = scanProj.projects.find((p) => p.name === 'order-service')!
+    expect(svcProj.launchFrom).toBe('project')
+    expect(svcProj.launchCwd).toBe(orderDir)
+    const projRunTask = svcProj.tasks.find((t) => t.id === 'run')!
+    expect(projRunTask.cwd).toBe(orderDir)
+    expect(projRunTask.argv).toEqual(['sh', join(ws, 'mvnw'), 'spring-boot:run'])
 
     // 自定义 workingDirectory 覆盖生效。
     const customDir = join(ws, 'common-lib')

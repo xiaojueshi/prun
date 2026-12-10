@@ -147,8 +147,10 @@ setInterval(() => {}, 1000)
     expect(names).toContain('api-gateway')
     expect(names).toContain('billing-svc')
     const billing = state.workspace.projects.find((p) => p.name === 'billing-svc')!
-    expect(billing.launchFrom).toBe('project')
+    // 聚合根 java-suite 有 bootstrap.yaml 且 billing-svc 无自身 bootstrap.* -> 智能默认从聚合根启动。
+    expect(billing.launchFrom).toBe('aggregator')
     expect(billing.meta.canLaunchFromAggregator).toBe(true)
+    expect(billing.meta.autoInferredAggregator).toBe(true)
 
     // 5. 启动 web-app 和 api-gateway（--wait 等待就绪），并直接 HTTP 请求它们验证真实可用！
     const startWeb = runBin(isolatedBin, ['start', 'web-app', '--root', ws, '--wait', ...baseFlags, '--json'], binDir)
