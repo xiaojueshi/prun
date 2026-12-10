@@ -87,6 +87,8 @@ export interface ProjectDescriptor {
   workingDirectory: string | null
   launchFrom: LaunchFrom
   launchCwd: string
+  envFile: string | null
+  env: Record<string, string>
   serviceTaskCount: number
   ready: boolean
   missingCommand: string | null
@@ -100,15 +102,25 @@ export interface OrchestrationView {
   id: string
   name: string
   autoStart: boolean
+  readyTimeoutSec: number
   createdAt: number
   items: Array<{
     projectId: string
     taskId: string | null
+    waitReady: boolean
     name: string
     taskLabel: string | null
     missing: boolean
     running: boolean
   }>
+}
+
+export interface AuthStatus {
+  ok: boolean
+  tokenRequired: boolean
+  lanEnabled: boolean
+  lanUrls: string[]
+  version: string
 }
 
 export interface GlobalOverview {

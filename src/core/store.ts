@@ -8,9 +8,10 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import type { PrunPaths } from '../shared/paths.ts'
+import { sanitizeEnvMap } from './env.ts'
 import type {
   LaunchFrom,
   OrchestrationItem,
@@ -240,7 +241,7 @@ export class PrunStore {
       const clean = sanitizeProjectSetting(merged)
       if (Object.keys(clean).length === 0) delete map[projectId]
       else map[projectId] = clean
-      await writeJsonAtomic(file, { version: 1, root: normalized, projects: map })
+      await writeJsonAtomic(file, { version: 1, root: normalized, projects: map }, 0o600)
       this.settingsCache.set(normalized, map)
       saved = clean
     })
@@ -288,8 +289,9 @@ export class PrunStore {
     input: {
       id?: string
       name: string
-      items: readonly { projectId: string; taskId?: string | null }[]
+      items: readonly { projectId: string; taskId?: string | null; waitReady?: boolean }[]
       autoStart?: boolean
+      readyTimeoutSec?: number
     },
   ): Promise<{ record: OrchestrationRecord; list: OrchestrationRecord[] }> {
     const name = typeof input.name === 'string' ? input.name.trim().slice(0, 60) : ''
@@ -307,8 +309,12 @@ export class PrunStore {
       return {
         projectId: item.projectId.trim(),
         taskId: typeof item.taskId === 'string' && item.taskId.trim().length > 0 ? item.taskId.trim() : null,
+        ...(item.waitReady === true ? { waitReady: true } : {}),
       }
     })
+    const readyTimeoutSec = typeof input.readyTimeoutSec === 'number'
+      ? clampInt(input.readyTimeoutSec, 5, 300, 60)
+      : undefined
 
     const normalized = resolve(root)
     const file = this.orchestrationsFile(normalized)
@@ -324,6 +330,11 @@ export class PrunStore {
         name,
         items,
         autoStart: input.autoStart === true,
+        ...(readyTimeoutSec !== undefined
+          ? { readyTimeoutSec }
+          : existing?.readyTimeoutSec !== undefined
+            ? { readyTimeoutSec: existing.readyTimeoutSec }
+            : {}),
         createdAt: existing?.createdAt ?? Date.now(),
       }
       savedList = existing === undefined
@@ -387,12 +398,15 @@ function hashRoot(root: string): string {
   return createHash('sha256').update(root).digest('hex').slice(0, HASH_LENGTH)
 }
 
-/** 原子写入 JSON 文件（tmp + rename）。 */
-async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
+/** 原子写入 JSON 文件（tmp + rename，可选收紧 POSIX 文件权限）。 */
+async function writeJsonAtomic(filePath: string, data: unknown, mode?: number): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true })
   const tempPath = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
   try {
     await writeFile(tempPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
+    if (mode !== undefined && process.platform !== 'win32') {
+      await chmod(tempPath, mode).catch(() => undefined)
+    }
     await rename(tempPath, filePath)
   } catch (error) {
     await unlink(tempPath).catch(() => undefined)
@@ -410,6 +424,8 @@ function sanitizeProjectSetting(value: unknown): ProjectSetting {
     manager?: PackageManagerId
     workingDirectory?: string
     launchFrom?: LaunchFrom
+    envFile?: string
+    env?: Record<string, string>
   } = {}
 
   if (typeof raw.defaultTaskId === 'string') {
@@ -433,6 +449,18 @@ function sanitizeProjectSetting(value: unknown): ProjectSetting {
   }
   if (raw.launchFrom === 'project' || raw.launchFrom === 'aggregator') {
     out.launchFrom = raw.launchFrom
+  }
+  if (typeof raw.envFile === 'string') {
+    const ef = raw.envFile.trim()
+    if (ef.length > 0 && ef.length <= 500 && !ef.includes('\n') && !ef.includes('\0')) {
+      out.envFile = ef
+    }
+  }
+  if (raw.env !== null && typeof raw.env === 'object') {
+    const cleanEnv = sanitizeEnvMap(raw.env)
+    if (Object.keys(cleanEnv).length > 0) {
+      out.env = cleanEnv
+    }
   }
   return out
 }

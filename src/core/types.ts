@@ -62,6 +62,10 @@ export interface ProjectSetting {
   readonly workingDirectory?: string
   /** Maven 多模块启动位置：`project`（默认）或 `aggregator`。 */
   readonly launchFrom?: LaunchFrom
+  /** 显式指定的 `.env` 文件路径（绝对路径或相对项目路径）。 */
+  readonly envFile?: string
+  /** 项目级自定义环境变量键值对（覆盖系统环境与 `envFile`）。 */
+  readonly env?: Readonly<Record<string, string>>
 }
 
 /** 项目设置更新补丁（显式传 `null` 表示清除该项覆盖）。 */
@@ -71,6 +75,8 @@ export interface ProjectSettingPatch {
   readonly manager?: PackageManagerId | null
   readonly workingDirectory?: string | null
   readonly launchFrom?: LaunchFrom | null
+  readonly envFile?: string | null
+  readonly env?: Readonly<Record<string, string>> | null
 }
 
 /** 单个可执行任务描述（附带实时工具链可用性）。 */
@@ -133,6 +139,10 @@ export interface ProjectDescriptor {
   readonly launchFrom: LaunchFrom
   /** 该项目默认启动工作目录。 */
   readonly launchCwd: string
+  /** 项目显式指定的环境变量文件路径（未配置时为 `null`）。 */
+  readonly envFile: string | null
+  /** 项目级自定义环境变量键值对。 */
+  readonly env: Readonly<Record<string, string>>
   /** 长驻服务任务数量。 */
   readonly serviceTaskCount: number
   /** 主任务是否就绪可启动。 */
@@ -161,6 +171,8 @@ export interface WorkspaceScanResult {
 export interface OrchestrationItem {
   readonly projectId: string
   readonly taskId: string | null
+  /** 是否等待该服务进入就绪状态（`running`）后再继续启动后续条目。 */
+  readonly waitReady?: boolean
 }
 
 /** 落盘的编排记录。 */
@@ -169,6 +181,8 @@ export interface OrchestrationRecord {
   readonly name: string
   readonly items: readonly OrchestrationItem[]
   readonly autoStart: boolean
+  /** `waitReady` 条目等待就绪的超时秒数（默认 60 秒）。 */
+  readonly readyTimeoutSec?: number
   readonly createdAt: number
 }
 
@@ -177,10 +191,12 @@ export interface OrchestrationView {
   readonly id: string
   readonly name: string
   readonly autoStart: boolean
+  readonly readyTimeoutSec: number
   readonly createdAt: number
   readonly items: readonly {
     readonly projectId: string
     readonly taskId: string | null
+    readonly waitReady: boolean
     readonly name: string
     readonly taskLabel: string | null
     readonly missing: boolean

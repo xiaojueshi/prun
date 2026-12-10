@@ -22,6 +22,7 @@ import { WorkspaceScanner } from './scanner.ts'
 import { PrunStore } from './store.ts'
 import type { ExecutableProbeResult, GlobalOverview, OrchestrationView, ProjectDescriptor, WorkspaceRecord } from './types.ts'
 
+export * from './env.ts'
 export * from './logs.ts'
 export * from './mise.ts'
 export * from './orchestrator.ts'

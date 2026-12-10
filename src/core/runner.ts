@@ -17,6 +17,7 @@ import { readdir, stat } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 import type { ManagedProcess, PortOwnerInfo } from '../supervisor/platform.ts'
 import type { ProcessSupervisor, ReconcileReport } from '../supervisor/index.ts'
+import { loadProjectEnvOverrides } from './env.ts'
 import {
   DEFAULT_RING_BYTES_PER_STREAM,
   RunLogStream,
@@ -337,7 +338,22 @@ export class ServiceRunner {
 
     const runCwd = task.cwd || project.launchCwd || project.path
     const runtimeEnv = await this.mise.getRuntimeEnv(runCwd)
-    const executable = this.mise.resolveExecutable(task.argv[0] ?? '', runtimeEnv)
+    let projectEnvOverrides: Record<string, string>
+    try {
+      projectEnvOverrides = await loadProjectEnvOverrides({
+        projectDir: project.path,
+        launchCwd: runCwd,
+        envFile: project.envFile,
+        env: project.env,
+      })
+    } catch (error) {
+      throw new RunnerError(400, 'invalid-env-file', errorMessage(error))
+    }
+    const spawnEnv: Record<string, string> = {
+      ...runtimeEnv,
+      ...projectEnvOverrides,
+    }
+    const executable = this.mise.resolveExecutable(task.argv[0] ?? '', spawnEnv)
     if (executable === null) {
       throw new RunnerError(
         409,
@@ -403,7 +419,7 @@ export class ServiceRunner {
         runId,
         argv: [executable, ...task.argv.slice(1)],
         cwd: runCwd,
-        env: runtimeEnv,
+        env: spawnEnv,
         root,
         projectId: project.id,
         projectName: project.name,

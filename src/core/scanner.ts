@@ -282,6 +282,8 @@ export class WorkspaceScanner {
           workingDirectory: override.workingDirectory ?? null,
           launchFrom: effectiveDraft.launchFrom ?? 'project',
           launchCwd,
+          envFile: override.envFile ?? null,
+          env: override.env !== undefined ? { ...override.env } : {},
           serviceTaskCount: services.length,
           ready: primary !== null && primary.available,
           missingCommand: primary === null || primary.available
