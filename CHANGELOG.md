@@ -3,6 +3,19 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本 (SemVer)](https://semver.org/lang/zh-CN/) 规范。
 提交记录通过 `bun run changelog` / `bun run release <version>` 自动归类生成，并在发布时同步至 GitHub Release Notes。
 
+## [0.3.0] - 2026-12-10
+
+### 新增 (Added)
+
+- **ui**: 新增工作区批量设置弹窗、单项目版本覆盖与运行环境管理页面 ([08f7768](https://github.com/xiaojueshi/prun/commit/08f7768b156de5ce301af40b33a01578d9817e9b))
+- **workspace**: 支持工作区默认配置继承、Maven bootstrap.yaml 智能聚合根推断与运行版本覆盖 ([4145ca6](https://github.com/xiaojueshi/prun/commit/4145ca6fdcf7acf3e5fb39e46b1484f0d575e642))
+- **runtime**: 新增与 mise 解耦的多来源运行环境管理与防冲突注入 ([e817304](https://github.com/xiaojueshi/prun/commit/e8173043c1fbad865a471009f84a13ef512ea338))
+
+### 文档与工程 (Maintenance)
+
+- 新增 ADR-0006 并更新词汇表、README 与 Agent 技能文档 ([0821c13](https://github.com/xiaojueshi/prun/commit/0821c13396fa1689f242869fefa2076672801a87))
+- 补充 v0.3.0 运行环境管理、工作区默认继承与 Maven 智能默认测试 ([d369ced](https://github.com/xiaojueshi/prun/commit/d369ced51dbdbb79207c63e128b0263267f39c72))
+
 ## [0.2.1] - 2026-12-10
 
 ### 修复 (Fixed)
@@ -37,5 +50,6 @@
 - SSE 实时事件流、NDJSON 结构化日志落盘与端口冲突归因诊断
 - 内置 CLI 自动更新（`prun update`），基于 Release 静态 `manifest.json` 绕开 GitHub API 限流，支持多镜像源自动回退与 SHA-256 强制校验
 - 配置 GitHub Actions CI 与 5 平台自动打包发布流水线（`darwin-arm64`、`darwin-x64`、`linux-x64`、`linux-arm64`、`windows-x64`）及跨平台一键安装脚本
+
 
 
