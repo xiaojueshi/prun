@@ -59,13 +59,17 @@ describe('CLI 自动更新工具函数', () => {
       DIRECT_MIRROR,
     ])
 
+    const defaultList = resolveMirrorList({ env: {} })
+    expect(defaultList[0]).toBe(DIRECT_MIRROR)
+    expect(defaultList).toContain('https://gh-proxy.org')
+
     const withPreferred = resolveMirrorList({ lastWorkingMirror: 'https://gh-proxy.com', env: {} })
     expect(withPreferred[0]).toBe('https://gh-proxy.com')
-    expect(withPreferred.at(-1)).toBe(DIRECT_MIRROR)
+    expect(withPreferred).toContain(DIRECT_MIRROR)
 
     const raw = 'https://github.com/xiaojueshi/prun/releases/latest/download/manifest.json'
     expect(buildMirroredUrl(raw, DIRECT_MIRROR)).toBe(raw)
-    expect(buildMirroredUrl(raw, 'https://ghfast.top/')).toBe(`https://ghfast.top/${raw}`)
+    expect(buildMirroredUrl(raw, 'https://gh-proxy.org/')).toBe(`https://gh-proxy.org/${raw}`)
     expect(buildMirroredUrl(raw, 'https://proxy.test/?target={url}')).toBe(`https://proxy.test/?target=${raw}`)
   })
 

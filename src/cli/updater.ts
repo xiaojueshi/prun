@@ -152,12 +152,12 @@ export interface PassiveUpdateNotice {
 /** 官方直连镜像标识常量。 */
 export const DIRECT_MIRROR = 'direct'
 
-/** 默认镜像源顺序（前缀型 GitHub 加速源 + 官方直连回退）。 */
+/** 默认下载源顺序（优先 GitHub 官方直连，不可达时自动回退至可用加速镜像）。 */
 export const DEFAULT_UPDATE_MIRRORS: readonly string[] = [
-  'https://ghfast.top',
-  'https://gh-proxy.com',
-  'https://mirror.ghproxy.com',
   DIRECT_MIRROR,
+  'https://gh-proxy.org',
+  'https://gh-proxy.com',
+  'https://hk.gh-proxy.com',
 ]
 
 /** 交互式自动检查缓存有效期（24 小时）。 */

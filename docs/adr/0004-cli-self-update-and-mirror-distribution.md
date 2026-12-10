@@ -4,7 +4,7 @@
 status: accepted
 ---
 
-`prun` 的 CLI 自动更新（`prun update` 与 24 小时交互式检查提示）与一键安装脚本不优先调用 GitHub REST API（`api.github.com`），而是由 GitHub Actions 在每次发布时随 5 个平台压缩包一并生成静态 `manifest.json` 与 `SHA256SUMS.txt` 上传至 GitHub Release；客户端优先通过内置多镜像源列表（`ghfast.top`、`gh-proxy.com`、`mirror.ghproxy.com` 及 `github.com` 官方直连）拉取 `releases/latest/download/manifest.json`，次选 `releases/latest` 的 `302 Location` 重定向，仅最后兜底访问带 `ETag` 与限流冷却退避的 GitHub API，并对全部下载包强制执行 SHA-256 校验与原子替换。
+`prun` 的 CLI 自动更新（`prun update` 与 24 小时交互式检查提示）与一键安装脚本不优先调用 GitHub REST API（`api.github.com`），而是由 GitHub Actions 在每次发布时随 5 个平台压缩包一并生成静态 `manifest.json` 与 `SHA256SUMS.txt` 上传至 GitHub Release；客户端默认优先直连 `github.com` 拉取 `releases/latest/download/manifest.json`，当官方直连不可达时自动回退至内置可用加速镜像（`gh-proxy.org`、`gh-proxy.com`、`hk.gh-proxy.com`），次选 `releases/latest` 的 `302 Location` 重定向，仅最后兜底访问带 `ETag` 与限流冷却退避的 GitHub API，并对全部下载包强制执行 SHA-256 校验与原子替换。
 
 ## Considered Options
 

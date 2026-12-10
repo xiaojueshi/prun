@@ -55,10 +55,10 @@ build_mirrors() {
     return
   fi
   printf '%s\n' \
-    "https://ghfast.top" \
+    "direct" \
+    "https://gh-proxy.org" \
     "https://gh-proxy.com" \
-    "https://mirror.ghproxy.com" \
-    "direct"
+    "https://hk.gh-proxy.com"
 }
 
 mirror_url() {

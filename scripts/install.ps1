@@ -28,10 +28,10 @@ function Get-Mirrors {
     return $list
   }
   return @(
-    'https://ghfast.top',
+    'direct',
+    'https://gh-proxy.org',
     'https://gh-proxy.com',
-    'https://mirror.ghproxy.com',
-    'direct'
+    'https://hk.gh-proxy.com'
   )
 }
 

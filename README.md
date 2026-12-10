@@ -2,112 +2,366 @@
 
 独立的、多 Agent 通用的本地多项目运行器，打包为**零外部依赖的单一可执行二进制文件**。
 
-支持 Java（Maven / Gradle，含多模块微服务）与前端（Bun / pnpm / npm / Yarn）项目的自动发现、服务生命周期与编排管理、`mise` 多版本工具链切换、结构化实时日志系统，以及三通道 AI Agent 接入（Streamable HTTP MCP、极轻 stdio MCP 桥接、CLI `--json`）。
+统一管理本地 Java（Maven / Gradle，含多模块微服务）与前端（Bun / pnpm / npm / Yarn）项目的自动发现、服务生命周期、项目级环境变量、多服务编排、`mise` 多版本工具链、结构化实时日志，以及三通道 AI Agent 接入（Streamable HTTP MCP、stdio MCP 桥接、CLI `--json`）。
+
+---
+
+## 目录
+
+- [核心特性](#核心特性)
+- [安装](#安装)
+- [快速上手](#快速上手)
+- [Web UI 使用指南](#web-ui-使用指南)
+- [局域网访问指南](#局域网访问指南)
+- [AI Agent / MCP 接入](#ai-agent--mcp-接入)
+- [CLI 命令速查](#cli-命令速查)
+- [自动更新与镜像源](#自动更新与镜像源)
+- [环境变量与数据目录](#环境变量与数据目录)
+- [排障与维护](#排障与维护)
+- [本地构建、测试与发版](#本地构建测试与发版)
+- [设计文档](#设计文档)
+
+---
 
 ## 核心特性
 
-- **单文件交付**：前端（React + Tailwind + Vite）产物内嵌进代码，通过 `bun build --compile` 编成单个可执行文件 `dist/prun`。
-- **防幽灵进程（核心可靠性）**：
-  - POSIX 独立进程组（`pgid === pid`）+ `__PRUN_RUN_ID` 环境变量追踪标记，`SIGTERM(-pgid)` → 宽限期 → `SIGKILL(-pgid)` → 逃逸子进程清扫；
+- **单文件零依赖交付**：React + Tailwind + Vite Web UI 内嵌进二进制，通过 `bun build --compile` 编成单个可执行文件 `prun`。
+- **防幽灵进程与崩溃自愈**：
+  - POSIX 独立进程组（`pgid === pid`）+ `__PRUN_RUN_ID` 追踪标记，`SIGTERM(-pgid)` → 宽限期 → `SIGKILL(-pgid)` → 逃逸子进程清扫；
   - Windows `taskkill /PID <pid> /T /F` 进程树终止 + CIM 启动时间校验 + `netstat -ano` 端口归因；
-  - `active-runs.json` 原子账本 + 进程启动时间指纹校验（防 PID 复用误杀），Daemon 崩溃重启后自动清扫上次残留进程；
-  - `O_CREAT | O_EXCL` 单实例锁与优雅退出。
-- **工作目录规范（ADR-0002）**：
-  - 普通项目与 Maven 多模块子模块默认一律以项目/模块自身目录为 `cwd` 启动（自动向上复用聚合根 `mvnw`）；
-  - 支持自定义 `workingDirectory` 覆盖，并对检测到聚合根含 `mvnw`/`bootstrap.yaml` 的模块提供一键切换「从聚合根启动」（`-pl <模块> -Dspring-boot.run.workingDirectory=<聚合根>`）。
-- **多 Agent 通用接入**：
-  - 原生 Streamable HTTP MCP：`http://127.0.0.1:4567/mcp`（6 个标准工具）；
-  - 极轻 stdio MCP 桥接：`prun mcp`（自动后台拉起 Daemon，桥接退出绝不误杀服务）；
-  - 全量 CLI + `--json` 兜底与通用引导文档 [skills/prun/SKILL.md](skills/prun/SKILL.md)。
-- **低资源占用 & 专业 Web UI**：
-  - SSE（`/events`）实时推送取代轮询，日志 ~80ms 合帧节流、256 KiB/流环形缓冲 + `.log.jsonl` 流式落盘；
-  - 现代深/浅色开发者 UI、`Cmd+K` 快捷面板、虚拟滚动专业日志抽屉（ANSI 彩色/纯文本切换、正则搜索定位、流与级别过滤、智能跟随、历史运行切换与端口冲突诊断卡）。
-- **内置 CLI 自动更新（ADR-0004）**：
-  - 支持 `prun update` 一键升级与 24 小时低打扰版本提示（`--json` 与 `mcp` 通道完全静默）；
-  - 通过 Release 静态 `manifest.json` 绕开 GitHub REST API 60 次/小时限流，内置多镜像源自动故障切换与 SHA-256 强制校验，更新时自动保护正在运行的本地服务不断线。
-- **局域网安全访问（ADR-0005）**：
-  - 支持 `prun daemon start --lan`（或 `PRUN_LAN=1`）开启局域网访问，动态放行私网 IP / `*.local` 并默认自动生成持久化访问令牌（`~/.prun/lan-token`），本机 CLI/MCP 零配置直连，局域网 Web UI 自动适配服务 IP 链接与口令锁屏。
+  - `active-runs.json` 原子账本 + 启动时间指纹校验（防 PID 复用误杀），Daemon 异常崩溃后重启自动清扫残留进程。
+- **工作目录规范（[ADR-0002](docs/adr/0002-project-dir-as-default-cwd.md)）**：普通项目与 Maven 多模块子模块默认一律以自身目录为 `cwd` 启动（自动向上复用聚合根 `mvnw`）；支持自定义 `workingDirectory` 与 Maven 一键切换「从聚合根启动」。
 - **项目级环境变量与顺序依赖编排**：
-  - 支持为单个项目配置自定义环境变量键值与可选 `envFile`（优先级 `系统 < envFile < 键值`，Web UI 敏感值默认掩码并支持 `.env` 批量粘贴导入）；
-  - 编排支持逐项勾选「等待就绪（`waitReady`）」，前置服务崩溃或超时自动中止后续依赖启动。
+  - 支持单个项目配置 `envFile` 与自定义 `env` 键值（优先级 `系统环境 < envFile < 显式键值`），敏感键默认掩码、配置文件 `0o600` 落盘；
+  - 编排支持错峰并行或逐项开启 `waitReady` 按就绪顺序串联启动，前置服务失败或超时自动中止后续启动。
+- **局域网安全访问（[ADR-0005](docs/adr/0005-lan-access-and-token-auth.md)）**：显式 `--lan` 开启，动态私网白名单 + 自动生成持久化访问口令（`~/.prun/lan-token`），本机 CLI/MCP 零配置直连，局域网 Web UI 自动适配服务 IP 链接。
+- **三通道多 Agent 接入**：原生 Streamable HTTP MCP（`/mcp`）、极轻 stdio 桥接（`prun mcp`）与全量 CLI `--json`。
+- **内置 CLI 自动更新（[ADR-0004](docs/adr/0004-cli-self-update-and-mirror-distribution.md)）**：基于 Release 静态 `manifest.json` 零 API 限流发现、多镜像源自动回退、SHA-256 强制校验与活跃服务保护。
 
-## 一键安装
+---
 
-### macOS / Linux
+## 安装
+
+### macOS / Linux（一键脚本）
 
 ```bash
-curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/xiaojueshi/prun/master/scripts/install.sh | bash
-# 或直连 GitHub：
-# curl -fsSL https://raw.githubusercontent.com/xiaojueshi/prun/master/scripts/install.sh | PRUN_UPDATE_DIRECT=1 bash
+# 默认安装到 ~/.local/bin/prun（自动优先直连 GitHub，不可达时回退加速镜像）
+curl -fsSL https://raw.githubusercontent.com/xiaojueshi/prun/master/scripts/install.sh | bash
 ```
+
+> 如直连 `raw.githubusercontent.com` 受限，可使用加速源拉取安装脚本：
+> ```bash
+> curl -fsSL https://gh-proxy.org/https://raw.githubusercontent.com/xiaojueshi/prun/master/scripts/install.sh | bash
+> # 或 jsDelivr CDN：
+> # curl -fsSL https://fastly.jsdelivr.net/gh/xiaojueshi/prun@master/scripts/install.sh | bash
+> ```
+
+可选环境变量：`PRUN_VERSION=v0.2.0`（指定版本）、`PRUN_INSTALL_DIR=/usr/local/bin`（安装目录）、`PRUN_UPDATE_MIRROR=https://...`（指定镜像）、`PRUN_UPDATE_DIRECT=1`（仅直连不回退）。
 
 ### Windows（PowerShell）
 
 ```powershell
-irm https://ghfast.top/https://raw.githubusercontent.com/xiaojueshi/prun/master/scripts/install.ps1 | iex
-# 或直连 GitHub：
-# $env:PRUN_UPDATE_DIRECT='1'; irm https://raw.githubusercontent.com/xiaojueshi/prun/master/scripts/install.ps1 | iex
+# 默认安装到 %LOCALAPPDATA%\prun\bin\prun.exe 并加入用户 PATH
+irm https://raw.githubusercontent.com/xiaojueshi/prun/master/scripts/install.ps1 | iex
 ```
 
-> 支持的预编译平台：`darwin-arm64`、`darwin-x64`、`linux-x64`、`linux-arm64`、`windows-x64`。
+> 如直连受限，可使用加速源：
+> ```powershell
+> irm https://gh-proxy.org/https://raw.githubusercontent.com/xiaojueshi/prun/master/scripts/install.ps1 | iex
+> # 或 jsDelivr CDN：
+> # irm https://fastly.jsdelivr.net/gh/xiaojueshi/prun@master/scripts/install.ps1 | iex
+> ```
 
-## 快速构建与测试
+### 手动下载
+
+前往 [GitHub Releases](https://github.com/xiaojueshi/prun/releases) 下载对应平台的压缩包并解压到 `PATH` 目录即可：
+- `prun-darwin-arm64.tar.gz`（macOS Apple Silicon）
+- `prun-darwin-x64.tar.gz`（macOS Intel）
+- `prun-linux-x64.tar.gz` / `prun-linux-arm64.tar.gz`
+- `prun-windows-x64.zip`
+
+---
+
+## 快速上手
+
+1. **验证安装**
+
+```bash
+prun --version
+prun doctor
+```
+
+2. **进入你的项目根目录，打开内置 Web UI**
+
+```bash
+cd /path/to/your-workspace
+prun ui
+```
+
+`prun` 会自动在后台拉起全局单实例守护进程（默认 `http://127.0.0.1:4567`），自动登记当前目录为工作区并在浏览器中打开管理面板。
+
+3. **或直接使用 CLI 启停服务与查看日志**
+
+```bash
+prun list                          # 列出当前工作区项目与运行中服务
+prun start order-service --wait    # 启动服务并等待端口就绪
+prun logs order-service -f         # 实时跟踪日志
+prun restart --all --changed-only  # 仅重启代码或配置有改动的服务
+prun stop --all                    # 停止当前工作区全部服务
+```
+
+---
+
+## Web UI 使用指南
+
+### 工作区与项目卡片
+- **工作区管理**：左侧边栏点击 `+` 可通过目录选择器逐层添加任意本地代码根目录，支持置顶与扫描深度配置；
+- **快捷面板**：按 `Cmd+K`（Windows/Linux 为 `Ctrl+K`）可随时全局搜索项目、切换工作区、快速启停服务或跳转日志；
+- **专业日志抽屉**：基于 SSE 实时推送与虚拟滚动，支持 ANSI 彩色/纯文本切换、正则搜索定位、`stdout`/`stderr` 流过滤、历史运行回放、纯文本下载与端口占用进程诊断卡。
+
+### 项目启动设置与环境变量
+点击任意项目卡片右上角设置图标，可配置：
+- **Maven 多模块启动位置**：检测到聚合根含 `mvnw`/`bootstrap.yaml` 时，可一键切换「从聚合根启动」（自动拼接 `-pl <模块> -Dspring-boot.run.workingDirectory=<聚合根>`）；
+- **默认任务 / 包管理器覆盖 / 自定义工作目录 / 自定义启动命令**；
+- **自定义环境变量（`env` & `envFile`）**：
+  - 覆盖优先级：`系统与 mise 运行时环境` < `显式指定的 envFile（如 .env.dev）` < `面板中显式配置的键值对`；
+  - 默认**不会**擅自代加载项目根目录 `.env`，避免与 Vite / Spring Boot 框架自带加载逻辑冲突；
+  - 支持逐行编辑键值与点击「粘贴 `.env`」批量导入；含 `SECRET` / `TOKEN` / `PASSWORD` / `KEY` / `AUTH` 等关键字的值默认掩码展示，点击眼睛图标可临时查看明文。
+
+### 服务编排（Orchestration）
+1. 在工作区视图勾选多个业务服务卡片，底部浮条点击「保存为编排…」；
+2. 如存在启动依赖（例如先起注册/配置中心，再起业务微服务）：
+   - 勾选「**顺序等待就绪**」可一键为所有选中项开启 `waitReady`，或点击底部浮条里的单个服务胶囊**逐项开关**等待就绪（带 `⏳` 标记）；
+   - 可自定义等待超时（默认 `60s`，支持 `5–300s`）；
+   - 启动时若某项 `waitReady` 服务崩溃或超时未就绪，会自动**立即中止后续依赖项启动**并提示被跳过服务；
+3. 勾选「打开自动启动」后，每个 Daemon 周期内首次打开该工作区时将自动拉起该编排。
+
+### `mise` 多版本工具链
+左侧边栏进入「mise 工具链」，可查看当前全局与项目/子目录生效的 JDK、Node、Bun 等语言版本，并一键切换全局或项目级版本。
+
+---
+
+## 局域网访问指南
+
+默认情况下 `prun` 仅监听 `127.0.0.1:4567` 以保证零配置本机安全。当需要用手机、平板或同局域网其他电脑查看日志与控制服务时，使用 `--lan` 启动守护进程：
+
+```bash
+# 如 Daemon 已在运行，先停止或直接重启切入局域网模式
+prun daemon restart --lan
+# 或全新启动
+prun daemon start --lan
+```
+
+开启后的行为说明：
+1. **自动生成并强制访问口令**：若未通过 `--token` / `PRUN_TOKEN` 手动指定口令，首次开启 `--lan` 会自动生成高强度随机口令并按 `0o600` 权限持久化至 `~/.prun/lan-token`；
+2. **查看直达链接**：终端（以及后续随时执行 `prun daemon status`）会打印局域网访问地址与口令，例如：
+   ```text
+   局域网访问地址：
+     - http://192.168.1.50:4567/?token=<你的口令>
+   访问口令（PRUN_TOKEN）：<你的口令>
+   ```
+3. **跨设备浏览器体验**：
+   - 打开带 `?token=...` 的直达链接会自动解锁并**立即从地址栏剥离 `token` 参数**（防止截图泄露）；
+   - 直接打开 `http://192.168.1.50:4567/` 会弹出「访问验证」锁屏框，输入口令即可解锁；
+   - 局域网浏览器访问时，运行中服务卡片里的 `localhost` / `127.0.0.1` 链接会**自动重写为当前局域网 IP**，点击可直接打开局域网设备上的对应服务；
+   - 左侧边栏底部提供一键复制局域网直达链接与「锁定」按钮；
+4. **本机 CLI / MCP 零配置**：本机终端运行 `prun list`、`prun ui`、`prun mcp` 会自动读取 `~/.prun/lan-token`，无需手动传 `--token`；
+5. **自定义或关闭鉴权**：
+   - 使用自定义口令：`PRUN_TOKEN=my-secret prun daemon start --lan`；
+   - 重置自动口令：删除 `~/.prun/lan-token` 后重启 Daemon 即可重新生成；
+   - 仅在完全隔离的受控内网关闭鉴权：`prun daemon start --lan --lan-no-auth`（不推荐在公共 Wi-Fi 使用）。
+
+---
+
+## AI Agent / MCP 接入
+
+完整 Agent 引导规范见 [skills/prun/SKILL.md](skills/prun/SKILL.md)。支持三种接入方式：
+
+### 方式 A：Streamable HTTP MCP（推荐，多 Agent 共享单实例）
+
+先运行 `prun daemon start`，然后在 Agent 的 MCP 配置中添加：
+
+```json
+{
+  "mcpServers": {
+    "prun": {
+      "url": "http://127.0.0.1:4567/mcp"
+    }
+  }
+}
+```
+
+> 多工作区场景直连 HTTP `/mcp` 时，调用工具请显式传入 `root`（工作区绝对路径）。若 Daemon 开启了 `PRUN_TOKEN`，请在 HTTP Header 中携带 `Authorization: Bearer <token>`。
+
+### 方式 B：极轻 stdio MCP 桥接（零手动启动 Daemon）
+
+```json
+{
+  "mcpServers": {
+    "prun": {
+      "command": "prun",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+> `prun mcp` 会在 Daemon 未启动时自动后台拉起、自动复用 `~/.prun/lan-token` 并将当前工作目录透传为默认 `root`；Agent 退出时绝不误杀已托管服务。
+
+### 方式 C：CLI + `--json` 兜底
+
+```bash
+prun list --json
+prun start <project> --wait --json
+prun logs <project> -n 120 --json
+prun restart --all --changed-only --json
+prun stop <project> --json
+```
+
+### 内置 6 个标准 MCP 工具
+
+| 工具名 | 作用 |
+| --- | --- |
+| `project_runner_list` | 列出工作区项目（含环境键名、默认任务、`launchFrom`）、编排与全局运行中服务（操作前先调用） |
+| `project_runner_start` | 按项目名/ID/路径启动服务或一次性任务，支持 `waitReady: true` 等待端口就绪 |
+| `project_runner_logs` | 读取运行中或历史运行日志，附带失败摘要与端口冲突占用进程信息 |
+| `project_runner_restart` | 重启单个服务、工作区全部或全局服务，支持 `changedOnly: true` 仅重启改动项 |
+| `project_runner_stop` | 停止单个服务、工作区全部或全局服务（自动清理整棵进程树） |
+| `project_runner_orchestration` | 管理与执行编排（`list` / `start` / `stop` / `save` / `delete`，支持逐项 `waitReady`） |
+
+---
+
+## CLI 命令速查
+
+```bash
+# 守护进程管理
+prun daemon start [--foreground] [--lan] [--lan-no-auth] [--port <port>] [--host <host>]
+prun daemon status [--json]
+prun daemon restart [--lan] [--lan-no-auth]
+prun daemon stop
+
+# 界面与 Agent 桥接
+prun ui [--root <dir>] [--no-open]
+prun mcp [--root <dir>]
+
+# 项目与服务生命周期
+prun list [--root <dir>] [--refresh] [--json]
+prun start <project> [--task <id>] [--wait] [--wait-timeout <sec>] [--json]
+prun start --orchestration <name|id> [--root <dir>] [--json]
+prun stop <runId|project> [--all] [--global] [--orchestration <name|id>] [--json]
+prun restart <runId|project> [--all] [--global] [--changed-only] [--wait] [--json]
+prun logs <runId|project> [-n <lines>] [-f|--follow] [--stream all|stdout|stderr] [--json]
+
+# 运维与更新
+prun doctor [--json]
+prun cleanup [--dry-run] [--all] [--json]
+prun update [--check] [--version <tag>] [--mirror <url>] [--direct] [--force] [--restart-daemon] [--json]
+prun --version
+prun --help
+```
+
+**通用选项**：`--json`（结构化输出）、`--root <dir>`（指定工作区目录，默认当前目录）、`--home <dir>`（覆盖数据目录）、`--host <host>`、`--port <port>`、`--token <token>`。
+
+---
+
+## 自动更新与镜像源
+
+```bash
+prun update --check                         # 仅检查是否有新版本
+prun update                                 # 下载、SHA-256 校验并原地原子升级
+prun update --version v0.2.0 --force        # 切换到指定版本或强制重装
+prun update --mirror https://gh-proxy.org   # 优先使用指定加速镜像
+prun update --direct                        # 强制仅直连 GitHub 官方（禁用镜像回退）
+prun update --restart-daemon                # 升级后强制立即重启 Daemon（默认有活跃服务时保持不断线）
+```
+
+- **默认直连 + 自动回退**：默认优先直连 `github.com` 静态发布地址（不走第三方镜像），仅在直连不可达时自动回退至可用加速镜像（`gh-proxy.org` / `gh-proxy.com` / `hk.gh-proxy.com`）；
+- **零限流设计**：优先拉取 Release 静态产物 `manifest.json`，不消耗 GitHub API 未认证 60 次/小时配额；兜底 API 自动启用 `ETag`（304 不计配额）与 403/429 冷却退避；
+- **活跃服务保护**：替换磁盘二进制后，若旧版 Daemon 当前无活跃服务会自动重启切换版本；若存在运行中的服务，会保持它们不断线并提示你在合适时机执行 `prun daemon restart`；
+- **静默版本提示**：交互式终端每 24 小时最多在后台非阻塞检查一次并输出一行升级提示（`--json`、`mcp` 与 CI 环境下完全禁用）。
+
+---
+
+## 环境变量与数据目录
+
+### 支持的环境变量
+
+| 变量名 | 说明 |
+| --- | --- |
+| `PRUN_HOME` | 覆盖数据根目录（默认 `~/.prun`） |
+| `PRUN_HOST` / `PRUN_PORT` | 覆盖 Daemon 监听地址与端口（默认 `127.0.0.1` / `4567`） |
+| `PRUN_LAN` | 设为 `1` 开启局域网访问模式（等价 `--lan`） |
+| `PRUN_LAN_NO_AUTH` | 设为 `1` 关闭局域网强制鉴权（等价 `--lan-no-auth`） |
+| `PRUN_TOKEN` | 显式指定访问令牌（保护 `/api/*`、`/events`、`/mcp`） |
+| `PRUN_UPDATE_MIRROR` | 自定义更新镜像前缀（逗号分隔，支持 `{url}` 模板） |
+| `PRUN_UPDATE_DIRECT` | 设为 `1` 强制跳过第三方镜像直连 GitHub |
+| `PRUN_NO_UPDATE_CHECK` | 设为 `1` 关闭交互式 CLI 的 24 小时后台版本检查提示 |
+| `GITHUB_TOKEN` / `GH_TOKEN` | 可选，仅在自动更新回退至 GitHub API 时提升限流配额 |
+
+### 本地数据目录（`~/.prun`）
+
+```text
+~/.prun/
+├── daemon.lock            # 全局单实例锁
+├── daemon.json            # 运行态元数据（PID、地址、lanUrls、版本）
+├── lan-token              # 局域网模式自动生成的持久化口令（0o600）
+├── active-runs.json       # 活跃托管进程账本（崩溃自愈指纹依据）
+├── workspaces.json        # 已登记工作区注册表
+├── update-state.json      # 更新检查缓存、可用镜像记忆与限流冷却状态
+├── settings/              # 工作区项目级设置与环境变量（0o600）
+├── orchestrations/        # 工作区服务编排配置
+└── logs/                  # 运行日志（.log.jsonl）、history.jsonl 与 audit.jsonl
+```
+
+---
+
+## 排障与维护
+
+- **系统体检**：`prun doctor`（同时支持在线与 Daemon 离线体检，检查账本一致性、平台进程组能力、端口探测工具、`mise` 环境与残留标记进程）；
+- **清扫孤儿残留进程**：先执行 `prun cleanup --dry-run` 预览，再执行 `prun cleanup` 安全清扫（不会误杀在线 Daemon 正常托管的服务）；
+- **端口冲突定位**：服务因端口被占用启动失败时，Web UI 日志抽屉与 `prun logs` 会自动展示占用进程名、PID 及是否由 `prun` 托管。
+
+---
+
+## 本地构建、测试与发版
 
 ```bash
 # 安装后端与前端依赖
 bun install
 bun install --cwd web
 
-# 类型检查
-bun run typecheck
-bun run typecheck:web
-
 # 构建 Web UI、内嵌静态产物并编译单文件二进制 dist/prun
 bun run build
 
-# 运行全套测试（Supervisor 防幽灵 + Core 引擎 + Daemon/MCP + 单二进制 E2E）
+# 前后端类型检查（依赖已生成的 src/generated/ui-assets.ts）
+bun run typecheck
+bun run typecheck:web
+
+# 运行全套测试（Core + Supervisor + Daemon/MCP + v0.2.0 特性 + 更新器 + 单二进制 E2E）
 bun test
 ```
 
-## 常用命令
+### 变更日志与发版
 
 ```bash
-./dist/prun daemon start         # 启动全局单实例守护进程（默认 127.0.0.1:4567）
-./dist/prun daemon start --lan   # 开启局域网访问（自动生成访问口令并打印局域网链接）
-./dist/prun ui                   # 在浏览器中打开内置 Web UI
-./dist/prun list --json          # 列出工作区项目与活跃运行
-./dist/prun start <project> --wait
-./dist/prun restart --all --changed-only
-./dist/prun logs <project> -f
-./dist/prun stop --all
-./dist/prun mcp                  # 启动 stdio MCP 桥接
-./dist/prun doctor               # 系统健康体检
-./dist/prun cleanup --dry-run    # 预览或清扫孤儿残留进程
-./dist/prun update --check       # 检查新版本（支持 --mirror <url> / --direct / --version <tag>）
-./dist/prun update               # 下载校验并原地升级（有活跃服务时保持不中断）
-./dist/prun daemon stop          # 优雅停止守护进程及全部托管服务
+# 预览自上个 tag 至今的变更日志
+bun run changelog -- --dry-run
+
+# 一键更新版本号、自动生成 CHANGELOG.md、提交并打 tag
+bun run release 0.2.1
+
+# 推送分支与 tag，触发 GitHub Actions 5 平台自动编译打包与 Release Notes 同步
+git push origin master && git push origin v0.2.1
 ```
 
-### 自动更新环境变量
-
-- `PRUN_UPDATE_MIRROR`：自定义镜像前缀（逗号分隔，如 `https://ghfast.top,https://gh-proxy.com`）；
-- `PRUN_UPDATE_DIRECT=1`：跳过第三方镜像，强制直连 GitHub 官方下载；
-- `PRUN_NO_UPDATE_CHECK=1`：关闭交互式 CLI 的 24 小时后台版本检查提示；
-- `GITHUB_TOKEN` / `GH_TOKEN`：可选，仅在回退到 GitHub API 时提升限流配额。
-
-### 发版与变更日志
-
-```bash
-bun run changelog -- --dry-run    # 预览自上个 tag 至今的变更日志
-bun run release 0.2.0             # 更新版本号、自动生成 CHANGELOG.md、提交并打 tag
-```
+---
 
 ## 设计文档
 
 - [CHANGELOG.md](CHANGELOG.md) — 版本变更记录
 - [GLOSSARY.md](GLOSSARY.md) — 领域词汇表
-- [docs/adr/0001-global-daemon-and-local-security.md](docs/adr/0001-global-daemon-and-local-security.md)
-- [docs/adr/0002-project-dir-as-default-cwd.md](docs/adr/0002-project-dir-as-default-cwd.md)
-- [docs/adr/0003-ndjson-streaming-log-storage.md](docs/adr/0003-ndjson-streaming-log-storage.md)
-- [docs/adr/0004-cli-self-update-and-mirror-distribution.md](docs/adr/0004-cli-self-update-and-mirror-distribution.md)
-- [docs/adr/0005-lan-access-and-token-auth.md](docs/adr/0005-lan-access-and-token-auth.md)
+- [docs/adr/0001-global-daemon-and-local-security.md](docs/adr/0001-global-daemon-and-local-security.md) — 全局单实例 Daemon 与本地防跨站安全边界
+- [docs/adr/0002-project-dir-as-default-cwd.md](docs/adr/0002-project-dir-as-default-cwd.md) — 项目自身目录作为默认启动 cwd 与 Maven 聚合根切换
+- [docs/adr/0003-ndjson-streaming-log-storage.md](docs/adr/0003-ndjson-streaming-log-storage.md) — 结构化 NDJSON 异步流式日志落盘
+- [docs/adr/0004-cli-self-update-and-mirror-distribution.md](docs/adr/0004-cli-self-update-and-mirror-distribution.md) — CLI 自更新与多镜像源抗限流分发
+- [docs/adr/0005-lan-access-and-token-auth.md](docs/adr/0005-lan-access-and-token-auth.md) — 局域网访问模式与强制持久化访问令牌
