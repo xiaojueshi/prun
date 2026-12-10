@@ -20,7 +20,7 @@ description: 使用独立的本地项目运行器 prun 管理工作区内的 Jav
   }
 }
 ```
-> 提示：直连 HTTP `/mcp` 且已登记多个工作区时，调用工具请显式传入 `root`（工作区绝对路径）。
+> 提示：直连 HTTP `/mcp` 且已登记多个工作区时，调用工具请显式传入 `root`（工作区绝对路径）。若 Daemon 开启了 `--lan` 或 `PRUN_TOKEN` 口令保护，请在配置中添加 `"headers": { "Authorization": "Bearer <口令>" }`（口令可通过 `prun daemon status` 查看）。
 
 ### 方式 B：极轻 stdio MCP 桥接（零手动启动 Daemon）
 ```json
@@ -57,7 +57,10 @@ prun stop <project> --json
 
 - **工作目录默认策略**：普通项目与 Maven 多模块子模块默认一律以项目/模块自身目录为 `cwd` 启动。若某 Spring Boot 微服务依赖聚合根的 `bootstrap.yaml`（如 Nacos 共享配置），可在 Web UI（`prun ui`）项目设置中一键切换「从聚合根启动」。
 - **项目级环境变量**：项目设置支持配置 `envFile` 与自定义 `env` 键值（优先级 `系统 < envFile < 键值`），`project_runner_list` 仅返回环境变量键名以防泄露敏感值。
-- **局域网访问**：运行 `prun daemon start --lan` 开启局域网访问与自动持久化口令（本机 CLI/`prun mcp` 自动复用无需手填）。
+- **局域网访问与口令保护**：
+  - `prun daemon start --lan`（或 `prun daemon restart --lan`）开启局域网访问并自动生成持久化口令（`~/.prun/lan-token`），也可用 `--token <口令>` 或 `PRUN_TOKEN` 自定义（仅受控内网可用 `--lan-no-auth` 关闭）；
+  - 本机 CLI 与 `prun mcp` 自动复用 `~/.prun/lan-token` 零配置直连，运行 `prun daemon status` 可查看局域网直达链接与口令；
+  - Daemon 与 Web UI 共享同一进程（`daemon start` 即同时托管 UI，`daemon stop` 会一并停止全部托管服务与 UI）。
 - **健康检查、升级与残留清扫**：
   - `prun doctor --json`：检查 Daemon 状态、账本一致性、端口工具与 `mise` 环境。
   - `prun cleanup --dry-run` / `prun cleanup`：预览或清扫异常遗留的孤儿进程（不会误杀在线 Daemon 正常托管的服务）。

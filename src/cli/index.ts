@@ -833,10 +833,12 @@ function printHelp(): void {
   prun <command> [options]
 
 核心子命令：
-  daemon [start|stop|status|restart] [--lan] [--lan-no-auth]
-                                       管理全局单实例守护进程（默认 127.0.0.1:4567；--lan 开启局域网访问与自动口令）
-  mcp                                  启动极轻 stdio MCP 桥接（自动拉起守护进程）
-  ui [--root <dir>] [--no-open]        打开内置开发者风格 Web UI
+  daemon [start|stop|status|restart] [--lan] [--lan-no-auth] [--token <token>] [-f|--foreground]
+                                       管理全局单实例守护进程（默认 127.0.0.1:4567）；
+                                       Daemon 同时托管内置 Web UI 与 MCP，\`daemon stop\` 会一并停止全部托管服务与 UI
+  ui [--root <dir>] [--no-open] [--lan] [--token <token>]
+                                       复用（或自动拉起）Daemon 并在浏览器中打开内置 Web UI，不额外启动独立进程
+  mcp [--root <dir>]                   启动极轻 stdio MCP 桥接（自动拉起守护进程并复用本机口令）
   list [--root <dir>] [--refresh]      列出工作区项目与运行中的服务
   start <project> [--task <id>] [--wait] [--orchestration <name>]
                                        启动项目服务/任务或编排
@@ -849,12 +851,21 @@ function printHelp(): void {
   cleanup [--dry-run] [--all]          清扫异常残留孤儿进程
   doctor                               体检守护进程、账本、平台能力与 mise 工具链
   update [--check] [--version <tag>] [--mirror <url>] [--direct] [--force] [--restart-daemon]
-                                       检查并自动更新 prun 二进制（内置多镜像源与 SHA-256 校验）
+                                       检查并自动更新 prun 二进制（默认直连 GitHub，不可达时自动回退镜像）
 
 通用选项：
   --json                               以结构化 JSON 输出（适合 Agent 与脚本集成）
   --root <dir>                         指定目标工作区目录（默认当前目录）
-  --port <port> / --host <host>        覆盖 Daemon 监听端口或地址
+  --port <port> / --host <host>        覆盖 Daemon 监听端口或地址（亦可用 PRUN_PORT / PRUN_HOST）
+  --lan                                开启局域网访问（监听 0.0.0.0 并默认强制启用持久化口令 ~/.prun/lan-token，亦可用 PRUN_LAN=1）
+  --lan-no-auth                        仅限隔离内网：在 --lan 模式下显式关闭强制口令鉴权（亦可用 PRUN_LAN_NO_AUTH=1）
+  --token <token>                      指定访问口令（保护 /api、/events、/mcp，亦可用 PRUN_TOKEN）
   --home <dir>                         覆盖数据目录（默认 ~/.prun，亦可用 PRUN_HOME）
+
+局域网与口令常用示例：
+  prun daemon start --lan                         开启局域网访问并自动生成持久化口令
+  prun daemon start --lan --token my-secret       开启局域网访问并指定自定义口令
+  prun daemon start --token my-secret             仅本机监听并开启口令保护
+  prun daemon status                              查看运行状态、局域网直达链接与当前口令
 `)
 }

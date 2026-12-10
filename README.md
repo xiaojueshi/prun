@@ -12,7 +12,7 @@
 - [安装](#安装)
 - [快速上手](#快速上手)
 - [Web UI 使用指南](#web-ui-使用指南)
-- [局域网访问指南](#局域网访问指南)
+- [局域网访问与口令保护（Token）指南](#局域网访问与口令保护token指南)
 - [AI Agent / MCP 接入](#ai-agent--mcp-接入)
 - [CLI 命令速查](#cli-命令速查)
 - [自动更新与镜像源](#自动更新与镜像源)
@@ -100,6 +100,11 @@ prun ui
 
 `prun` 会自动在后台拉起全局单实例守护进程（默认 `http://127.0.0.1:4567`），自动登记当前目录为工作区并在浏览器中打开管理面板。
 
+> **Daemon 与 Web UI 的关系**：Web UI **不是独立进程**，而是内嵌在 `prun` 二进制中、由 Daemon 的同一个 HTTP 服务（默认 `4567` 端口）直接托管。
+> - 运行 `prun daemon start` 后，Web UI 服务端就已经随之启动，浏览器直接打开 `http://127.0.0.1:4567/` 即可使用；
+> - `prun ui` 不会多起进程，它只是复用（或在未启动时自动拉起）Daemon、登记当前目录并帮你打开浏览器；
+> - 运行 `prun daemon stop` 会优雅停止所有由 `prun` 托管的业务服务，并**一并关闭 Web UI、REST API、SSE 与 `/mcp`**，释放监听端口。
+
 3. **或直接使用 CLI 启停服务与查看日志**
 
 ```bash
@@ -141,35 +146,76 @@ prun stop --all                    # 停止当前工作区全部服务
 
 ---
 
-## 局域网访问指南
+## 局域网访问与口令保护（Token）指南
 
-默认情况下 `prun` 仅监听 `127.0.0.1:4567` 以保证零配置本机安全。当需要用手机、平板或同局域网其他电脑查看日志与控制服务时，使用 `--lan` 启动守护进程：
+默认情况下 `prun` 仅监听 `127.0.0.1:4567` 且免密，保证零配置本机安全。按需开启局域网访问或口令保护（`PRUN_TOKEN`）的常用方式如下：
+
+### 1. 四种常用启动方式
 
 ```bash
-# 如 Daemon 已在运行，先停止或直接重启切入局域网模式
-prun daemon restart --lan
-# 或全新启动
+# 方式 1（推荐）：开启局域网访问 + 自动生成持久化口令（~/.prun/lan-token）
 prun daemon start --lan
+# 若 Daemon 已在运行，直接重启切入局域网模式：
+prun daemon restart --lan
+
+# 方式 2：开启局域网访问 + 指定自定义口令（命令行或环境变量均可）
+prun daemon start --lan --token my-secret-token
+# 或：
+PRUN_TOKEN=my-secret-token PRUN_LAN=1 prun daemon start
+
+# 方式 3：仅本机监听（不开放局域网），但额外启用口令保护
+prun daemon start --token my-secret-token
+
+# 方式 4：仅限完全隔离的受控内网，显式关闭局域网强制鉴权（不推荐在公共 Wi-Fi 使用）
+prun daemon start --lan --lan-no-auth
 ```
 
-开启后的行为说明：
-1. **自动生成并强制访问口令**：若未通过 `--token` / `PRUN_TOKEN` 手动指定口令，首次开启 `--lan` 会自动生成高强度随机口令并按 `0o600` 权限持久化至 `~/.prun/lan-token`；
-2. **查看直达链接**：终端（以及后续随时执行 `prun daemon status`）会打印局域网访问地址与口令，例如：
-   ```text
-   局域网访问地址：
-     - http://192.168.1.50:4567/?token=<你的口令>
-   访问口令（PRUN_TOKEN）：<你的口令>
-   ```
-3. **跨设备浏览器体验**：
-   - 打开带 `?token=...` 的直达链接会自动解锁并**立即从地址栏剥离 `token` 参数**（防止截图泄露）；
-   - 直接打开 `http://192.168.1.50:4567/` 会弹出「访问验证」锁屏框，输入口令即可解锁；
-   - 局域网浏览器访问时，运行中服务卡片里的 `localhost` / `127.0.0.1` 链接会**自动重写为当前局域网 IP**，点击可直接打开局域网设备上的对应服务；
-   - 左侧边栏底部提供一键复制局域网直达链接与「锁定」按钮；
-4. **本机 CLI / MCP 零配置**：本机终端运行 `prun list`、`prun ui`、`prun mcp` 会自动读取 `~/.prun/lan-token`，无需手动传 `--token`；
-5. **自定义或关闭鉴权**：
-   - 使用自定义口令：`PRUN_TOKEN=my-secret prun daemon start --lan`；
-   - 重置自动口令：删除 `~/.prun/lan-token` 后重启 Daemon 即可重新生成；
-   - 仅在完全隔离的受控内网关闭鉴权：`prun daemon start --lan --lan-no-auth`（不推荐在公共 Wi-Fi 使用）。
+> 也可以直接运行 `prun ui --lan`（或 `prun ui --lan --token <口令>`）：若 Daemon 尚未启动，会自动以局域网模式拉起并打开浏览器。
+
+### 2. 查看局域网地址与当前口令
+
+启动时或之后任意时刻运行 `prun daemon status`，终端都会展示当前监听信息、局域网直达链接与口令：
+
+```bash
+prun daemon status
+```
+
+```text
+prun Daemon 运行中：http://127.0.0.1:4567 (PID=12345, 活跃运行=2, RSS=24.1 MB)
+  局域网访问地址：
+    - http://192.168.1.50:4567/?token=<你的口令>
+  访问口令（PRUN_TOKEN）：<你的口令>
+```
+
+- **自动持久化口令**：未显式传 `--token` / `PRUN_TOKEN` 时，`--lan` 会自动生成高强度随机口令并以 `0o600` 权限保存至 `~/.prun/lan-token`；如需轮换重置，删除 `~/.prun/lan-token` 后执行 `prun daemon restart --lan` 即可。
+
+### 3. 各客户端如何携带口令（Token）
+
+- **跨设备浏览器（手机 / 平板 / 其他电脑）**：
+  - 打开带 `?token=<口令>` 的直达链接会自动解锁，并**立即从地址栏剥离 `token` 参数**（防截图或复制网址时泄露）；
+  - 直接访问 `http://192.168.1.50:4567/` 会弹出「访问验证」锁屏框，输入口令即可解锁并持久保存在浏览器；
+  - 局域网访问时，运行中服务卡片里的 `localhost` / `127.0.0.1` 链接会**自动重写为当前局域网 IP**，点击即可直接访问对应服务；左侧边栏底部支持一键复制局域网直达链接与「锁定」清除口令。
+- **本机 CLI 与 `prun mcp`**：
+  - 使用自动生成的 `~/.prun/lan-token` 时，本机 CLI（`prun list` / `prun ui` / `prun logs` 等）与 `prun mcp` **自动读取复用，无需手动传 `--token`**；
+  - 若使用自定义的 `--token` / `PRUN_TOKEN` 启动 Daemon，调用 CLI 时通过 `--token <口令>` 或环境变量 `PRUN_TOKEN=<口令>` 传入即可。
+- **REST API / SSE / `curl`**：支持 `Authorization: Bearer <口令>` 请求头或 `?token=<口令>` 查询参数：
+  ```bash
+  curl -H "Authorization: Bearer <你的口令>" http://192.168.1.50:4567/api/health
+  curl "http://192.168.1.50:4567/events?token=<你的口令>"
+  ```
+- **Streamable HTTP MCP（开启口令保护时）**：
+  ```json
+  {
+    "mcpServers": {
+      "prun": {
+        "url": "http://127.0.0.1:4567/mcp",
+        "headers": {
+          "Authorization": "Bearer <你的口令>"
+        }
+      }
+    }
+  }
+  ```
 
 ---
 
@@ -234,15 +280,15 @@ prun stop <project> --json
 ## CLI 命令速查
 
 ```bash
-# 守护进程管理
-prun daemon start [--foreground] [--lan] [--lan-no-auth] [--port <port>] [--host <host>]
+# 守护进程管理（Daemon 同时托管 Web UI 与 MCP；stop 会一并停止全部托管服务与 UI）
+prun daemon start [--foreground] [--lan] [--lan-no-auth] [--token <token>] [--port <port>] [--host <host>]
 prun daemon status [--json]
-prun daemon restart [--lan] [--lan-no-auth]
+prun daemon restart [--lan] [--lan-no-auth] [--token <token>]
 prun daemon stop
 
 # 界面与 Agent 桥接
-prun ui [--root <dir>] [--no-open]
-prun mcp [--root <dir>]
+prun ui [--root <dir>] [--no-open] [--lan] [--token <token>]
+prun mcp [--root <dir>] [--token <token>]
 
 # 项目与服务生命周期
 prun list [--root <dir>] [--refresh] [--json]
