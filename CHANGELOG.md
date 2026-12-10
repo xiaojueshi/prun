@@ -3,6 +3,19 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本 (SemVer)](https://semver.org/lang/zh-CN/) 规范。
 提交记录通过 `bun run changelog` / `bun run release <version>` 自动归类生成，并在发布时同步至 GitHub Release Notes。
 
+## [0.2.0] - 2026-12-10
+
+### 新增 (Added)
+
+- **release**: 新增 CHANGELOG.md 自动生成与一键发版脚本，Release 自动同步变更日志 ([a671832](https://github.com/xiaojueshi/prun/commit/a6718324421d086017e553e06c85d0cd0fce50f2))
+- **orchestration**: 编排支持逐项按就绪顺序串联启动（waitReady）与前置失败中止 ([89b33a2](https://github.com/xiaojueshi/prun/commit/89b33a260684780849a6769eb865968700d8f3af))
+- **env**: 新增项目级自定义环境变量与 envFile 配置，支持敏感值掩码与 .env 粘贴导入 ([938fa8f](https://github.com/xiaojueshi/prun/commit/938fa8f889ae43d68d8a7d9ff39b162abaf9e7f6))
+- **lan**: 新增局域网访问模式、动态私网白名单、强制持久化口令与 Web UI 锁屏适配 ([8f45d98](https://github.com/xiaojueshi/prun/commit/8f45d98ad4fe23c98acccc382655d34a48646f19))
+
+### 文档与工程 (Maintenance)
+
+- 在类型检查前先生成内嵌前端静态产物模块 ([17dfaf0](https://github.com/xiaojueshi/prun/commit/17dfaf041a4409d3101b2e5d2608c1162498cc09))
+
 ## [0.1.0] - 2026-12-10
 
 ### 新增 (Added)
@@ -14,3 +27,4 @@
 - SSE 实时事件流、NDJSON 结构化日志落盘与端口冲突归因诊断
 - 内置 CLI 自动更新（`prun update`），基于 Release 静态 `manifest.json` 绕开 GitHub API 限流，支持多镜像源自动回退与 SHA-256 强制校验
 - 配置 GitHub Actions CI 与 5 平台自动打包发布流水线（`darwin-arm64`、`darwin-x64`、`linux-x64`、`linux-arm64`、`windows-x64`）及跨平台一键安装脚本
+

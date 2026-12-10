@@ -1,6 +1,6 @@
 {
   "name": "prun",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "独立的、多 Agent 通用的本地多项目运行器（单文件二进制）",
   "type": "module",
   "private": true,
