@@ -1,6 +1,13 @@
 import {
+  Check,
+  Copy,
+  Eye,
+  EyeOff,
   Folder,
+  Globe,
   LayoutGrid,
+  Lock,
+  LogOut,
   Menu,
   Moon,
   Pin,
@@ -21,8 +28,15 @@ import { OverviewView } from './components/OverviewView'
 import { ProjectSettingsModal } from './components/ProjectSettingsModal'
 import { ToolsView } from './components/ToolsView'
 import { WorkspaceView } from './components/WorkspaceView'
-import { api, subscribeEvents } from './lib/api'
-import type { FullStateSnapshot, LogChunk, ProjectDescriptor, PrunEvent, RunSnapshot } from './types'
+import {
+  api,
+  bootstrapAuthTokenFromUrl,
+  clearStoredAuthToken,
+  getStoredAuthToken,
+  setStoredAuthToken,
+  subscribeEvents,
+} from './lib/api'
+import type { AuthStatus, FullStateSnapshot, LogChunk, ProjectDescriptor, PrunEvent, RunSnapshot } from './types'
 
 type ActiveView = 'overview' | 'workspace' | 'tools'
 
@@ -33,6 +47,16 @@ export function App() {
     if (saved === 'light') return false
     return window.matchMedia('(prefers-color-scheme: dark)').matches
   })
+
+  // 启动前先从 URL 剥离并持久化 ?token=...，防止地址栏截图泄露口令。
+  const [authReady, setAuthReady] = useState(false)
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null)
+  const [authLocked, setAuthLocked] = useState(false)
+  const [authEpoch, setAuthEpoch] = useState(0)
+  const [tokenInput, setTokenInput] = useState('')
+  const [tokenVisible, setTokenVisible] = useState(false)
+  const [tokenError, setTokenError] = useState<string | null>(null)
+  const [copiedLanUrl, setCopiedLanUrl] = useState(false)
 
   const initialUrlRoot = new URLSearchParams(window.location.search).get('root') ?? undefined
   const [view, setView] = useState<ActiveView>(initialUrlRoot ? 'workspace' : 'overview')
@@ -95,6 +119,25 @@ export function App() {
     return () => clearTimeout(t)
   }, [toast])
 
+  useEffect(() => {
+    const initialToken = bootstrapAuthTokenFromUrl()
+    void api
+      .getAuthStatus()
+      .then((info) => {
+        setAuthStatus(info)
+        if (info.tokenRequired && initialToken.length === 0) {
+          setAuthLocked(true)
+          setLoading(false)
+        }
+      })
+      .catch(() => {
+        // 旧版或离线 Daemon 忽略认证预检，由主请求继续处理。
+      })
+      .finally(() => {
+        setAuthReady(true)
+      })
+  }, [])
+
   const fetchState = useCallback(
     async (opts: { root?: string; refresh?: boolean; auto?: boolean } = {}) => {
       try {
@@ -103,11 +146,20 @@ export function App() {
           refresh: opts.refresh,
           auto: opts.auto,
         })
+        setAuthLocked(false)
+        setTokenError(null)
         setState(next)
         if (!selectedRootRef.current && next.workspace?.root) {
           setSelectedRoot(next.workspace.root)
         }
       } catch (err) {
+        const status = (err as { status?: number })?.status
+        if (status === 401) {
+          setAuthLocked(true)
+          setConnected(false)
+          setTokenError('访问令牌无效或已变更，请重新输入 PRUN_TOKEN')
+          return
+        }
         notify(err instanceof Error ? err.message : String(err), 'error')
       } finally {
         setLoading(false)
@@ -118,11 +170,13 @@ export function App() {
 
   // 初始化与切换工作区时加载快照（Web UI 触发 auto=1）
   useEffect(() => {
+    if (!authReady || authLocked) return
     void fetchState({ root: selectedRoot, auto: true })
-  }, [selectedRoot, fetchState])
+  }, [authReady, authLocked, authEpoch, selectedRoot, fetchState])
 
   // SSE 实时事件推送（彻底取代定时轮询）
   useEffect(() => {
+    if (!authReady || authLocked) return
     let refreshDebounce: ReturnType<typeof setTimeout> | null = null
     const scheduleRefresh = () => {
       if (refreshDebounce !== null) return
@@ -165,7 +219,57 @@ export function App() {
       if (refreshDebounce !== null) clearTimeout(refreshDebounce)
       unsubscribe()
     }
-  }, [fetchState])
+  }, [authReady, authLocked, authEpoch, fetchState])
+
+  const handleUnlock = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const trimmed = tokenInput.trim()
+    if (!trimmed) {
+      setTokenError('请输入访问口令（PRUN_TOKEN）')
+      return
+    }
+    setBusy('auth')
+    setTokenError(null)
+    setStoredAuthToken(trimmed)
+    try {
+      const next = await api.getState({ root: selectedRootRef.current, auto: true })
+      setState(next)
+      if (!selectedRootRef.current && next.workspace?.root) {
+        setSelectedRoot(next.workspace.root)
+      }
+      setAuthLocked(false)
+      setTokenInput('')
+      setAuthEpoch((n) => n + 1)
+    } catch (err) {
+      clearStoredAuthToken()
+      setTokenError(err instanceof Error ? err.message : '口令验证失败')
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const handleLock = () => {
+    clearStoredAuthToken()
+    setAuthLocked(true)
+    setConnected(false)
+    setState(null)
+    setTokenError(null)
+  }
+
+  const handleCopyLanUrl = async (baseUrl: string) => {
+    const token = getStoredAuthToken()
+    const full = authStatus?.tokenRequired && token.length > 0
+      ? `${baseUrl}/?token=${encodeURIComponent(token)}`
+      : `${baseUrl}/`
+    try {
+      await navigator.clipboard.writeText(full)
+      setCopiedLanUrl(true)
+      notify('已复制局域网访问链接', 'success')
+      setTimeout(() => setCopiedLanUrl(false), 2000)
+    } catch {
+      notify(full, 'info')
+    }
+  }
 
   const syncUrlRoot = useCallback((root: string | undefined) => {
     const url = new URL(window.location.href)
@@ -294,6 +398,70 @@ export function App() {
   }
 
   const activeWorkspace = state?.workspace ?? null
+
+  if (authLocked) {
+    return (
+      <div className="flex h-full items-center justify-center bg-zinc-50 p-4 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
+        <form
+          onSubmit={(e) => void handleUnlock(e)}
+          className="w-full max-w-sm space-y-4 rounded-2xl border border-zinc-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-zinc-900"
+        >
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-sm">
+              <Lock className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-base font-bold">prun 访问验证</h1>
+              <p className="text-xs text-zinc-500">
+                {authStatus?.lanEnabled ? '局域网访问已启用口令保护' : '守护进程已开启 PRUN_TOKEN 保护'}
+              </p>
+            </div>
+          </div>
+
+          <label className="block space-y-1.5">
+            <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+              访问口令（PRUN_TOKEN）
+            </span>
+            <div className="relative flex items-center">
+              <input
+                type={tokenVisible ? 'text' : 'password'}
+                value={tokenInput}
+                onChange={(e) => setTokenInput(e.target.value)}
+                autoFocus
+                placeholder="输入终端打印的访问口令"
+                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 py-2 pr-9 pl-3 font-mono-code text-xs text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+              />
+              <button
+                type="button"
+                onClick={() => setTokenVisible((v) => !v)}
+                className="absolute right-2 rounded p-1 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+              >
+                {tokenVisible ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
+          </label>
+
+          {tokenError ? (
+            <div className="rounded-lg bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400">
+              {tokenError}
+            </div>
+          ) : null}
+
+          <button
+            type="submit"
+            disabled={busy === 'auth'}
+            className="w-full rounded-lg bg-indigo-600 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+          >
+            {busy === 'auth' ? '验证中…' : '解锁面板'}
+          </button>
+
+          <p className="text-[11px] leading-relaxed text-zinc-400">
+            提示：在主机终端执行 <code className="font-mono-code">prun daemon status</code> 可查看当前访问口令与局域网直达链接。
+          </p>
+        </form>
+      </div>
+    )
+  }
 
   return (
     <div className="flex h-full overflow-hidden bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
@@ -476,6 +644,49 @@ export function App() {
             })
           )}
         </div>
+
+        {/* 底部版本、局域网访问与安全状态区 */}
+        {authStatus ? (
+          <div className="border-t border-zinc-200 px-3 py-2.5 text-[11px] dark:border-zinc-800">
+            <div className="flex items-center justify-between gap-2 text-zinc-500">
+              <span className="font-mono-code">prun v{authStatus.version}</span>
+              <div className="flex items-center gap-1.5">
+                {authStatus.lanEnabled ? (
+                  <span className="inline-flex items-center gap-1 rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                    <Globe className="h-2.5 w-2.5" /> LAN
+                  </span>
+                ) : null}
+                {authStatus.tokenRequired ? (
+                  <button
+                    type="button"
+                    onClick={handleLock}
+                    title="清除本机浏览器口令并锁屏"
+                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                  >
+                    <LogOut className="h-2.5 w-2.5" /> 锁定
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            {authStatus.lanEnabled && authStatus.lanUrls.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => void handleCopyLanUrl(authStatus.lanUrls[0]!)}
+                title={`点击复制局域网访问链接：${authStatus.lanUrls[0]}`}
+                className="mt-1.5 flex w-full items-center gap-1.5 rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-left font-mono-code text-[10px] text-zinc-600 hover:border-indigo-400 hover:text-indigo-600 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400 dark:hover:border-indigo-500/50 dark:hover:text-indigo-300"
+              >
+                <span className="min-w-0 flex-1 truncate">
+                  {authStatus.lanUrls[0]!.replace(/^https?:\/\//, '')}
+                </span>
+                {copiedLanUrl ? (
+                  <Check className="h-3 w-3 shrink-0 text-emerald-500" />
+                ) : (
+                  <Copy className="h-3 w-3 shrink-0 opacity-70" />
+                )}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </aside>
 
       {/* 右侧主内容 + 可伸缩日志抽屉 */}
@@ -598,8 +809,9 @@ export function App() {
                 void api
                   .startOrchestration(activeWorkspace.root, id)
                   .then((res) => {
+                    const skippedCount = res.skipped?.length ?? 0
                     notify(
-                      `编排已启动 ${res.started.length} 个服务${res.failed.length > 0 ? `，失败 ${res.failed.length} 个` : ''}`,
+                      `编排已启动 ${res.started.length} 个服务${res.failed.length > 0 ? `，失败 ${res.failed.length} 个` : ''}${skippedCount > 0 ? `，跳过 ${skippedCount} 个` : ''}`,
                       res.failed.length > 0 ? 'error' : 'success',
                     )
                     return fetchState({ root: activeWorkspace.root })

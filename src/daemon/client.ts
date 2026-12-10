@@ -12,6 +12,7 @@
 import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { getPrunPaths } from '../shared/paths.ts'
+import { isWildcardBindHost, readSavedLanToken } from './network.ts'
 import { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, type DaemonRuntimeMeta } from './server.ts'
 
 /** 客户端构造选项。 */
@@ -20,6 +21,10 @@ export interface DaemonClientOptions {
   readonly host?: string
   readonly port?: number
   readonly token?: string
+  /** 自动拉起 Daemon 时是否启用局域网模式。 */
+  readonly lan?: boolean
+  /** 自动拉起局域网 Daemon 时是否关闭强制 Token 鉴权。 */
+  readonly lanNoAuth?: boolean
   /** 开发模式下（非单文件编译二进制）用于自拉起守护进程的入口脚本路径。 */
   readonly entryScript?: string
 }
@@ -48,6 +53,10 @@ export async function readDaemonMeta(prunHome?: string): Promise<DaemonRuntimeMe
         startedAt: parsed.startedAt ?? 0,
         version: parsed.version ?? '0.1.0',
         tokenRequired: parsed.tokenRequired === true,
+        lanEnabled: parsed.lanEnabled === true,
+        lanUrls: Array.isArray(parsed.lanUrls)
+          ? parsed.lanUrls.filter((u): u is string => typeof u === 'string')
+          : [],
       }
     }
     return null
@@ -63,7 +72,10 @@ export class DaemonClient {
   private readonly prunHome?: string
   private readonly host: string
   private readonly port?: number
-  private readonly token: string
+  private readonly explicitToken: string
+  private cachedLanToken = ''
+  private readonly lan: boolean
+  private readonly lanNoAuth: boolean
   private readonly entryScript?: string
 
   /**
@@ -75,8 +87,26 @@ export class DaemonClient {
     this.prunHome = options.prunHome
     this.host = options.host ?? process.env.PRUN_HOST ?? DEFAULT_DAEMON_HOST
     this.port = options.port ?? (process.env.PRUN_PORT ? Number(process.env.PRUN_PORT) : undefined)
-    this.token = options.token ?? process.env.PRUN_TOKEN ?? ''
+    this.explicitToken = (options.token ?? process.env.PRUN_TOKEN ?? '').trim()
+    this.lan = options.lan === true || process.env.PRUN_LAN === '1' || process.env.PRUN_LAN === 'true'
+    this.lanNoAuth = options.lanNoAuth === true || process.env.PRUN_LAN_NO_AUTH === '1'
     this.entryScript = options.entryScript
+  }
+
+  /** 获取当前有效鉴权令牌（显式传入优先，其次自动复用本机 `~/.prun/lan-token`）。 */
+  getEffectiveToken(): string {
+    return this.explicitToken.length > 0 ? this.explicitToken : this.cachedLanToken
+  }
+
+  /** 若未显式传入令牌，尝试从本机 `~/.prun/lan-token` 同步已持久化的局域网令牌。 */
+  async syncSavedToken(): Promise<string> {
+    if (this.explicitToken.length > 0) return this.explicitToken
+    const paths = getPrunPaths(this.prunHome)
+    const saved = await readSavedLanToken(paths.lanToken)
+    if (saved !== null) {
+      this.cachedLanToken = saved
+    }
+    return this.cachedLanToken
   }
 
   /**
@@ -85,25 +115,38 @@ export class DaemonClient {
    * @returns 在线返回 `{ url, health }`，否则返回 `null`
    */
   async probe(): Promise<{ url: string; health: Record<string, unknown> } | null> {
+    const connectHost = isWildcardBindHost(this.host) ? DEFAULT_DAEMON_HOST : this.host
     const candidates: string[] = []
     if (this.port !== undefined) {
-      candidates.push(`http://${this.host}:${this.port}`)
+      candidates.push(`http://${connectHost}:${this.port}`)
     }
     const meta = await readDaemonMeta(this.prunHome)
     if (meta !== null && !candidates.includes(meta.url)) {
       candidates.push(meta.url)
     }
-    const fallbackUrl = `http://${this.host}:${DEFAULT_DAEMON_PORT}`
+    if (this.explicitToken.length === 0 && (meta?.tokenRequired === true || this.lan)) {
+      await this.syncSavedToken()
+    }
+    const fallbackUrl = `http://${connectHost}:${DEFAULT_DAEMON_PORT}`
     if (!candidates.includes(fallbackUrl)) {
       candidates.push(fallbackUrl)
     }
 
     for (const url of candidates) {
       try {
-        const res = await fetch(`${url}/api/health`, {
+        let res = await fetch(`${url}/api/health`, {
           headers: this.authHeaders(),
           signal: AbortSignal.timeout(1200),
         })
+        if (res.status === 401 && this.explicitToken.length === 0) {
+          await this.syncSavedToken()
+          if (this.cachedLanToken.length > 0) {
+            res = await fetch(`${url}/api/health`, {
+              headers: this.authHeaders(),
+              signal: AbortSignal.timeout(1200),
+            })
+          }
+        }
         if (res.ok) {
           const health = (await res.json()) as Record<string, unknown>
           if (health.ok === true) return { url, health }
@@ -205,8 +248,9 @@ export class DaemonClient {
    */
   authHeaders(): Headers {
     const headers = new Headers({ accept: 'application/json' })
-    if (this.token.length > 0) {
-      headers.set('authorization', `Bearer ${this.token}`)
+    const token = this.getEffectiveToken()
+    if (token.length > 0) {
+      headers.set('authorization', `Bearer ${token}`)
     }
     return headers
   }
@@ -218,6 +262,8 @@ export class DaemonClient {
     const daemonArgs = ['daemon', 'start', '--foreground']
     if (this.host !== DEFAULT_DAEMON_HOST) daemonArgs.push('--host', this.host)
     if (this.port !== undefined) daemonArgs.push('--port', String(this.port))
+    if (this.lan) daemonArgs.push('--lan')
+    if (this.lanNoAuth) daemonArgs.push('--lan-no-auth')
 
     const isCompiledBinary = isCompiledPrunBinary()
     const [exe, argv] = isCompiledBinary
@@ -227,7 +273,9 @@ export class DaemonClient {
     const env: Record<string, string | undefined> = {
       ...process.env,
       ...(this.prunHome !== undefined ? { PRUN_HOME: this.prunHome } : {}),
-      ...(this.token.length > 0 ? { PRUN_TOKEN: this.token } : {}),
+      ...(this.explicitToken.length > 0 ? { PRUN_TOKEN: this.explicitToken } : {}),
+      ...(this.lan ? { PRUN_LAN: '1' } : {}),
+      ...(this.lanNoAuth ? { PRUN_LAN_NO_AUTH: '1' } : {}),
     }
 
     const child = spawn(exe, argv, {

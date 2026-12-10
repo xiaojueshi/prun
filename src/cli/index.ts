@@ -68,14 +68,16 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   const host = stringFlag(parsed.flags, 'host')
   const port = numberFlag(parsed.flags, 'port')
   const token = stringFlag(parsed.flags, 'token')
-  const client = new DaemonClient({ prunHome, host, port, token })
+  const lan = parsed.flags.lan === true
+  const lanNoAuth = parsed.flags['lan-no-auth'] === true
+  const client = new DaemonClient({ prunHome, host, port, token, lan, lanNoAuth })
   const finishUpdateCheck = startPassiveUpdateCheck({ cmd, asJson, prunHome })
 
   try {
     let exitCode: number
     switch (cmd) {
       case 'daemon':
-        exitCode = await handleDaemon(parsed, client, { prunHome, host, port, token, asJson })
+        exitCode = await handleDaemon(parsed, client, { prunHome, host, port, token, lan, lanNoAuth, asJson })
         break
       case 'mcp':
         await runStdioMcpBridge({
@@ -140,7 +142,15 @@ export async function runCli(argv: readonly string[]): Promise<number> {
 async function handleDaemon(
   parsed: ParsedArgs,
   client: DaemonClient,
-  opts: { prunHome?: string; host?: string; port?: number; token?: string; asJson: boolean },
+  opts: {
+    prunHome?: string
+    host?: string
+    port?: number
+    token?: string
+    lan: boolean
+    lanNoAuth: boolean
+    asJson: boolean
+  },
 ): Promise<number> {
   const action = parsed.positionals[1] ?? 'start'
   const foreground = parsed.flags.foreground === true || parsed.flags.f === true
@@ -158,6 +168,7 @@ async function handleDaemon(
       console.log(
         `prun Daemon 运行中：${alive.url} (PID=${alive.health.pid}, 活跃运行=${alive.health.activeRuns}, RSS=${rssMb} MB)`,
       )
+      printLanAccessInfo(alive.health.lanEnabled === true, alive.health.lanUrls, client.getEffectiveToken(), alive.health.tokenRequired === true)
     } else {
       console.log('prun Daemon 未运行')
     }
@@ -200,8 +211,12 @@ async function handleDaemon(
       }
     }
     const url = await client.ensureRunning()
-    if (opts.asJson) console.log(JSON.stringify({ ok: true, url }))
-    else console.log(`prun Daemon 已重启：${url}`)
+    const nextAlive = await client.probe()
+    if (opts.asJson) console.log(JSON.stringify({ ok: true, url, ...(nextAlive?.health ?? {}) }, null, 2))
+    else {
+      console.log(`prun Daemon 已重启：${url}`)
+      printLanAccessInfo(nextAlive?.health.lanEnabled === true, nextAlive?.health.lanUrls, client.getEffectiveToken(), nextAlive?.health.tokenRequired === true)
+    }
     return 0
   }
 
@@ -209,15 +224,18 @@ async function handleDaemon(
     if (foreground) {
       const daemon = await startDaemon({
         prunHome: opts.prunHome,
-        host: opts.host ?? DEFAULT_DAEMON_HOST,
+        host: opts.host,
         port: opts.port ?? DEFAULT_DAEMON_PORT,
         token: opts.token,
+        lan: opts.lan,
+        lanNoAuth: opts.lanNoAuth,
         installSignalHandlers: true,
       })
       if (opts.asJson) {
         console.log(JSON.stringify({ ok: true, ...daemon.meta, reconciled: daemon.reconcileReport }))
       } else {
         console.log(`prun Daemon 已在前台启动：${daemon.meta.url} (PID=${daemon.meta.pid})`)
+        printLanAccessInfo(daemon.meta.lanEnabled, daemon.meta.lanUrls, daemon.token, daemon.meta.tokenRequired)
         if (daemon.reconcileReport.reapedCount > 0) {
           console.log(`启动自愈已清理 ${daemon.reconcileReport.reapedCount} 个上次异常残留进程`)
         }
@@ -233,6 +251,7 @@ async function handleDaemon(
       console.log(JSON.stringify({ ok: true, url, ...(alive?.health ?? {}) }, null, 2))
     } else {
       console.log(`prun Daemon 已就绪：${url} (PID=${alive?.health.pid ?? '-'})`)
+      printLanAccessInfo(alive?.health.lanEnabled === true, alive?.health.lanUrls, client.getEffectiveToken(), alive?.health.tokenRequired === true)
     }
     return 0
   }
@@ -246,10 +265,20 @@ async function handleUi(parsed: ParsedArgs, client: DaemonClient, asJson: boolea
   const baseUrl = await client.ensureRunning()
   // 仅当显式指定 --root，或当前目录并非用户主目录/系统根目录时自动登记为工作区，避免误把整个家目录加入扫描。
   const isHomeOrFsRoot = cwd === resolve(os.homedir()) || cwd === '/' || /^[A-Za-z]:\\?$/.test(cwd)
+  const alive = await client.probe()
+  const activeToken = client.getEffectiveToken()
   let targetUrl = `${baseUrl}/`
+  const params = new URLSearchParams()
   if (explicitRoot !== undefined || !isHomeOrFsRoot) {
     await client.requestJson('POST', '/api/workspaces', { root: cwd })
-    targetUrl = `${baseUrl}/?root=${encodeURIComponent(cwd)}`
+    params.set('root', cwd)
+  }
+  if (alive?.health.tokenRequired === true && activeToken.length > 0) {
+    params.set('token', activeToken)
+  }
+  const qs = params.toString()
+  if (qs.length > 0) {
+    targetUrl = `${baseUrl}/?${qs}`
   }
 
   if (parsed.flags['no-open'] !== true) {
@@ -257,9 +286,16 @@ async function handleUi(parsed: ParsedArgs, client: DaemonClient, asJson: boolea
   }
 
   if (asJson) {
-    console.log(JSON.stringify({ ok: true, url: targetUrl, root: explicitRoot !== undefined || !isHomeOrFsRoot ? cwd : null }))
+    console.log(JSON.stringify({
+      ok: true,
+      url: targetUrl,
+      root: explicitRoot !== undefined || !isHomeOrFsRoot ? cwd : null,
+      lanEnabled: alive?.health.lanEnabled === true,
+      lanUrls: alive?.health.lanUrls ?? [],
+    }))
   } else {
     console.log(`prun Web UI：${targetUrl}`)
+    printLanAccessInfo(alive?.health.lanEnabled === true, alive?.health.lanUrls, activeToken, alive?.health.tokenRequired === true)
   }
   return 0
 }
@@ -305,12 +341,17 @@ async function handleStart(parsed: ParsedArgs, client: DaemonClient, asJson: boo
       orchestration: { name: string }
       started: RunSnapshot[]
       failed: Array<{ projectId: string; message: string }>
+      skipped?: Array<{ projectId: string; reason: string }>
     }>('POST', '/api/orchestrations/start', { root, id: orch, name: orch })
     if (asJson) console.log(JSON.stringify(res, null, 2))
     else {
-      console.log(`编排「${res.orchestration.name}」已启动 ${res.started.length} 个服务，失败 ${res.failed.length} 个`)
+      const skippedList = res.skipped ?? []
+      console.log(
+        `编排「${res.orchestration.name}」已启动 ${res.started.length} 个服务，失败 ${res.failed.length} 个${skippedList.length > 0 ? `，中止跳过 ${skippedList.length} 个` : ''}`,
+      )
       for (const run of res.started) console.log(`  + ${run.projectName} runId=${run.id} status=${run.status}`)
       for (const fail of res.failed) console.error(`  ! ${fail.projectId}: ${fail.message}`)
+      for (const skip of skippedList) console.error(`  - ${skip.projectId}: ${skip.reason}`)
     }
     return res.failed.length > 0 ? 1 : 0
   }
@@ -683,6 +724,32 @@ async function resolveRunId(
   throw new Error(`找不到匹配的运行记录：${target}`)
 }
 
+function printLanAccessInfo(
+  lanEnabled: boolean,
+  lanUrlsRaw: unknown,
+  token: string,
+  tokenRequired: boolean,
+): void {
+  if (!lanEnabled) return
+  const urls = Array.isArray(lanUrlsRaw)
+    ? lanUrlsRaw.filter((u): u is string => typeof u === 'string' && u.length > 0)
+    : []
+  if (urls.length === 0) {
+    console.log('  局域网模式：已开启（未检测到可用非回环 IPv4 网卡）')
+  } else {
+    console.log('  局域网访问地址：')
+    for (const url of urls) {
+      const suffix = tokenRequired && token.length > 0 ? `/?token=${encodeURIComponent(token)}` : '/'
+      console.log(`    - ${url}${suffix}`)
+    }
+  }
+  if (tokenRequired) {
+    console.log(token.length > 0 ? `  访问口令（PRUN_TOKEN）：${token}` : '  访问口令：已启用（未在当前终端提供）')
+  } else {
+    console.log('  安全提示：已通过 --lan-no-auth 关闭局域网鉴权，请仅在受信任内网使用')
+  }
+}
+
 function printRunLine(verb: string, run: RunSnapshot): void {
   const extras = [
     `status=${run.status}`,
@@ -766,7 +833,8 @@ function printHelp(): void {
   prun <command> [options]
 
 核心子命令：
-  daemon [start|stop|status|restart]   管理全局单实例守护进程（默认 127.0.0.1:4567）
+  daemon [start|stop|status|restart] [--lan] [--lan-no-auth]
+                                       管理全局单实例守护进程（默认 127.0.0.1:4567；--lan 开启局域网访问与自动口令）
   mcp                                  启动极轻 stdio MCP 桥接（自动拉起守护进程）
   ui [--root <dir>] [--no-open]        打开内置开发者风格 Web UI
   list [--root <dir>] [--refresh]      列出工作区项目与运行中的服务

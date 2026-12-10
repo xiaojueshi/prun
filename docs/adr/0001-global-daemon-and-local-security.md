@@ -16,3 +16,4 @@ status: accepted
 
 - Daemon 暴露了可执行任意 `customCommand` 的 HTTP 接口，为防范恶意网页通过浏览器发起 CSRF 或 DNS Rebinding 攻击，必须默认强制校验 `Host` 白名单（仅本机回环地址）与 `Origin` 同源策略（带非同源 `Origin` 一律拒绝），同时保留可选的 `PRUN_TOKEN` 鉴权。
 - 客户端（CLI、`prun mcp`）无 `Origin` 头可零配置直连，而跨站浏览器页面无法调用写接口。
+- 后续针对显式局域网访问模式（`--lan`）的私网白名单扩展与强制持久化访问令牌策略，详见 [ADR-0005](./0005-lan-access-and-token-auth.md)。

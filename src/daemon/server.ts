@@ -23,6 +23,13 @@ import { PrunCore, RunnerError, type FullStateSnapshot } from '../core/index.ts'
 import type { PackageManagerId, PrunEvent } from '../core/types.ts'
 import { EMBEDDED_UI_ASSETS } from '../generated/ui-assets.ts'
 import { createPrunMcpServer } from '../mcp/tools.ts'
+import {
+  isAllowedHostHeader,
+  isAllowedOriginHeader,
+  isWildcardBindHost,
+  listLanIpv4Addresses,
+  loadOrCreateLanToken,
+} from './network.ts'
 import { PRUN_VERSION } from '../shared/version.ts'
 import {
   acquireDaemonLock,
@@ -44,10 +51,15 @@ export interface DaemonRuntimeMeta {
   readonly pid: number
   readonly host: string
   readonly port: number
+  /** 本机回环连接地址（开启 `0.0.0.0` 监听时始终写入 `127.0.0.1` 确保本机稳定可达）。 */
   readonly url: string
   readonly startedAt: number
   readonly version: string
   readonly tokenRequired: boolean
+  /** 是否开启局域网访问模式。 */
+  readonly lanEnabled: boolean
+  /** 本机局域网可访问地址列表（未开启局域网模式时为空数组）。 */
+  readonly lanUrls: readonly string[]
 }
 
 /** 启动守护进程选项。 */
@@ -56,6 +68,10 @@ export interface StartDaemonOptions {
   readonly host?: string
   readonly port?: number
   readonly token?: string
+  /** 是否开启局域网访问模式（等价于 `PRUN_LAN=1` 或 `--host 0.0.0.0`）。 */
+  readonly lan?: boolean
+  /** 局域网模式下是否显式关闭强制 Token 鉴权（极少数受控内网场景使用，默认 `false`）。 */
+  readonly lanNoAuth?: boolean
   /** 可选额外允许的开发环境 Origin（仅本地联调 Vite dev server 时使用）。 */
   readonly devOrigin?: string
   /** 是否注册进程级 `SIGINT` / `SIGTERM` 优雅关闭钩子（测试内嵌启动时可设 `false`）。 */
@@ -67,6 +83,8 @@ export interface StartDaemonOptions {
 /** 运行中的守护进程句柄。 */
 export interface RunningDaemon {
   readonly meta: DaemonRuntimeMeta
+  /** 本次守护进程实际生效的访问令牌（未开启鉴权时为空字符串）。 */
+  readonly token: string
   readonly core: PrunCore
   readonly reconcileReport: ReconcileReport
   /** 守护进程优雅关闭并释放全部资源后兑现（供前台进程安全退出）。 */
@@ -78,14 +96,18 @@ export interface RunningDaemon {
 /**
  * 启动全局单实例 `prun` 守护进程。
  *
- * @param options 监听地址、端口、数据目录与鉴权选项
+ * @param options 监听地址、端口、局域网模式、数据目录与鉴权选项
  * @returns 运行中的守护进程句柄
  * @throws 当已有活跃 Daemon 持有单实例锁或端口已被占用时抛出错误
  */
 export async function startDaemon(options: StartDaemonOptions = {}): Promise<RunningDaemon> {
-  const host = options.host ?? process.env.PRUN_HOST ?? DEFAULT_DAEMON_HOST
+  const configuredHost = options.host ?? process.env.PRUN_HOST
+  const lanRequested = options.lan === true
+    || parseBoolEnv(process.env.PRUN_LAN)
+    || (configuredHost !== undefined && isWildcardBindHost(configuredHost))
+  const host = configuredHost ?? (lanRequested ? '0.0.0.0' : DEFAULT_DAEMON_HOST)
   const port = options.port ?? parsePortEnv(process.env.PRUN_PORT) ?? DEFAULT_DAEMON_PORT
-  const token = options.token ?? process.env.PRUN_TOKEN ?? ''
+  const lanNoAuth = options.lanNoAuth === true || parseBoolEnv(process.env.PRUN_LAN_NO_AUTH)
   const devOrigin = options.devOrigin ?? process.env.PRUN_DEV_ORIGIN ?? ''
 
   const core = new PrunCore({
@@ -93,6 +115,16 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
     stopGraceMs: options.stopGraceMs,
     readyGraceMs: options.readyGraceMs,
   })
+
+  // 局域网模式下默认强制启用访问令牌；未手动指定时自动生成并持久化至 ~/.prun/lan-token。
+  const explicitToken = (options.token ?? process.env.PRUN_TOKEN ?? '').trim()
+  const token = explicitToken.length > 0
+    ? explicitToken
+    : lanRequested && !lanNoAuth
+      ? await loadOrCreateLanToken(core.paths.lanToken)
+      : ''
+
+  const localLanIps = lanRequested ? listLanIpv4Addresses() : []
 
   // 1. 获取全局单实例锁（自动接管崩溃遗留的陈旧锁）。
   const lock: LockAcquireResult = await acquireDaemonLock(core.paths.daemonLock, core.adapter, {
@@ -200,17 +232,6 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
     return shutdownPromise
   }
 
-  const allowedOrigins = (actualPort: number): Set<string> => {
-    const origins = new Set<string>([
-      `http://127.0.0.1:${actualPort}`,
-      `http://localhost:${actualPort}`,
-      `http://[::1]:${actualPort}`,
-      `http://${host}:${actualPort}`,
-    ])
-    if (devOrigin.length > 0) origins.add(devOrigin)
-    return origins
-  }
-
   try {
     server = Bun.serve({
       hostname: host,
@@ -222,16 +243,20 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
         }
 
         const actualPort = server?.port ?? port
-        // 1. Host 白名单校验（防 DNS Rebinding）。
+        const currentLanIps = lanRequested ? listLanIpv4Addresses() : localLanIps
+        const lanUrls = lanRequested ? currentLanIps.map((ip) => `http://${ip}:${actualPort}`) : []
+
+        // 1. Host 白名单校验（防 DNS Rebinding；局域网模式放行私网 IP 与 *.local）。
         const hostHeader = (req.headers.get('host') ?? '').toLowerCase()
-        if (hostHeader.length > 0 && !isAllowedHost(hostHeader, host)) {
-          return jsonResponse(403, { error: 'forbidden-host', message: '拒绝非本地 Host 访问' })
+        if (hostHeader.length > 0 && !isAllowedHostHeader(hostHeader, host, lanRequested, currentLanIps)) {
+          return jsonResponse(403, { error: 'forbidden-host', message: '拒绝非受信任 Host 访问' })
         }
 
         // 2. Origin 同源校验（防浏览器跨站 CSRF 滥用写接口）。
         const originHeader = req.headers.get('origin')
-        const allowed = allowedOrigins(actualPort)
-        if (originHeader !== null && !allowed.has(originHeader)) {
+        const originAllowed = originHeader === null
+          || isAllowedOriginHeader(originHeader, actualPort, host, lanRequested, devOrigin, currentLanIps)
+        if (!originAllowed) {
           return jsonResponse(403, { error: 'forbidden-origin', message: '拒绝非同源跨站请求' })
         }
 
@@ -241,7 +266,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
         // CORS 预检（仅放行受信任同源或 devOrigin）。
         if (req.method === 'OPTIONS') {
           const headers = new Headers()
-          if (originHeader !== null && allowed.has(originHeader)) {
+          if (originHeader !== null && originAllowed) {
             headers.set('access-control-allow-origin', originHeader)
             headers.set('access-control-allow-methods', 'GET, POST, PATCH, DELETE, OPTIONS')
             headers.set('access-control-allow-headers', 'content-type, authorization, mcp-session-id, x-prun-default-root')
@@ -249,7 +274,22 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
           return new Response(null, { status: 204, headers })
         }
 
-        // 3. 可选 PRUN_TOKEN 鉴权（保护 /api、/events 与 /mcp；根页面静态资源免鉴权以便展示输入口令或本机浏览）。
+        // 免鉴权的只读认证状态端点（仅告知前端是否需要输入 Token，绝不泄露 Token 本身）。
+        if (req.method === 'GET' && pathname === '/api/auth/status') {
+          const response = jsonResponse(200, {
+            ok: true,
+            tokenRequired: token.length > 0,
+            lanEnabled: lanRequested,
+            lanUrls,
+            version: PRUN_VERSION,
+          })
+          if (originHeader !== null && originAllowed) {
+            response.headers.set('access-control-allow-origin', originHeader)
+          }
+          return response
+        }
+
+        // 3. PRUN_TOKEN 鉴权（保护 /api、/events 与 /mcp；根页面静态资源与 /api/auth/status 免鉴权以便展示锁屏输入）。
         if (
           token.length > 0
           && (pathname.startsWith('/api/') || pathname === '/events' || pathname === '/mcp')
@@ -311,7 +351,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
                 'content-type': 'text/event-stream; charset=utf-8',
                 'cache-control': 'no-cache, no-transform',
                 connection: 'keep-alive',
-                ...(originHeader !== null && allowed.has(originHeader)
+                ...(originHeader !== null && originAllowed
                   ? { 'access-control-allow-origin': originHeader }
                   : {}),
               },
@@ -326,13 +366,15 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
               host,
               port: actualPort,
               tokenRequired: token.length > 0,
+              lanEnabled: lanRequested,
+              lanUrls,
               requestShutdown: () => {
                 setTimeout(() => {
                   void shutdown()
                 }, 40)
               },
             })
-            if (originHeader !== null && allowed.has(originHeader)) {
+            if (originHeader !== null && originAllowed) {
               response.headers.set('access-control-allow-origin', originHeader)
             }
             return response
@@ -361,14 +403,18 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
   }
 
   const actualPort = server.port ?? port
+  const connectHost = isWildcardBindHost(host) ? DEFAULT_DAEMON_HOST : host
+  const lanUrls = lanRequested ? localLanIps.map((ip) => `http://${ip}:${actualPort}`) : []
   const meta: DaemonRuntimeMeta = {
     pid: process.pid,
     host,
     port: actualPort,
-    url: `http://${host}:${actualPort}`,
+    url: `http://${connectHost}:${actualPort}`,
     startedAt,
     version: PRUN_VERSION,
     tokenRequired: token.length > 0,
+    lanEnabled: lanRequested,
+    lanUrls,
   }
 
   await mkdir(dirname(core.paths.daemonMeta), { recursive: true })
@@ -386,6 +432,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
 
   return {
     meta,
+    token,
     core,
     reconcileReport,
     closed,
@@ -399,6 +446,8 @@ interface ApiContext {
   readonly host: string
   readonly port: number
   readonly tokenRequired: boolean
+  readonly lanEnabled: boolean
+  readonly lanUrls: readonly string[]
   readonly requestShutdown: () => void
 }
 
@@ -422,6 +471,8 @@ async function handleApiRequest(req: Request, url: URL, ctx: ApiContext): Promis
       heapUsedBytes: mem.heapUsed,
       activeRuns: core.runner.listActiveRuns().length,
       tokenRequired: ctx.tokenRequired,
+      lanEnabled: ctx.lanEnabled,
+      lanUrls: ctx.lanUrls,
     })
   }
 
@@ -569,7 +620,7 @@ async function handleApiRequest(req: Request, url: URL, ctx: ApiContext): Promis
     return jsonResponse(200, { runs })
   }
 
-  // 项目启动设置（含 workingDirectory 与 launchFrom）
+  // 项目启动设置（含 workingDirectory、launchFrom 与项目级环境变量）
   if (method === 'POST' && path === '/api/projects/settings') {
     const body = await readJsonBody(req)
     const root = requireRoot(body.root)
@@ -582,6 +633,12 @@ async function handleApiRequest(req: Request, url: URL, ctx: ApiContext): Promis
       launchFrom: body.launchFrom === 'project' || body.launchFrom === 'aggregator' || body.launchFrom === null
         ? body.launchFrom
         : undefined,
+      envFile: typeof body.envFile === 'string' || body.envFile === null ? body.envFile : undefined,
+      env: body.env === null
+        ? null
+        : body.env !== undefined && typeof body.env === 'object' && !Array.isArray(body.env)
+          ? (body.env as Record<string, string>)
+          : undefined,
     })
     core.scanner.invalidate(root)
     core.runner.emit({ type: 'workspace:changed', root })
@@ -592,12 +649,15 @@ async function handleApiRequest(req: Request, url: URL, ctx: ApiContext): Promis
   if (method === 'POST' && path === '/api/orchestrations/save') {
     const body = await readJsonBody(req)
     const root = requireRoot(body.root)
-    const items = Array.isArray(body.items) ? (body.items as Array<{ projectId: string; taskId?: string | null }>) : []
+    const items = Array.isArray(body.items)
+      ? (body.items as Array<{ projectId: string; taskId?: string | null; waitReady?: boolean }>)
+      : []
     const { record } = await core.orchestrator.save(root, {
       id: typeof body.id === 'string' ? body.id : undefined,
       name: String(body.name ?? ''),
       items,
       autoStart: body.autoStart === true,
+      readyTimeoutSec: typeof body.readyTimeoutSec === 'number' ? body.readyTimeoutSec : undefined,
     })
     const scan = await core.scanner.scan(root)
     return jsonResponse(200, {
@@ -773,20 +833,16 @@ function requireRoot(value: unknown): string {
   return value.trim()
 }
 
-function isAllowedHost(hostHeader: string, configuredHost: string): boolean {
-  const hostname = hostHeader.startsWith('[')
-    ? hostHeader.slice(0, hostHeader.indexOf(']') + 1)
-    : (hostHeader.split(':')[0] ?? '')
-  return hostname === '127.0.0.1'
-    || hostname === 'localhost'
-    || hostname === '[::1]'
-    || hostname === configuredHost.toLowerCase()
-}
-
 function parsePortEnv(raw: string | undefined): number | null {
   if (raw === undefined || raw.trim().length === 0) return null
   const num = Number(raw)
   return Number.isInteger(num) && num > 0 && num <= 65535 ? num : null
+}
+
+function parseBoolEnv(raw: string | undefined): boolean {
+  if (raw === undefined) return false
+  const val = raw.trim().toLowerCase()
+  return val === '1' || val === 'true' || val === 'yes'
 }
 
 /** 列出指定路径下的子目录、面包屑与轻量工程标记（供 Web UI 逐层点选目录）。 */

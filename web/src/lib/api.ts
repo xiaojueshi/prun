@@ -1,6 +1,7 @@
 /** REST API 与 SSE 实时流客户端封装。 */
 
 import type {
+  AuthStatus,
   FullStateSnapshot,
   LaunchFrom,
   LogChunk,
@@ -11,12 +12,101 @@ import type {
   WorkspaceRecord,
 } from '../types'
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+const AUTH_TOKEN_KEY = 'prun:token'
+
+/** 读取浏览器中已保存的访问口令（`PRUN_TOKEN`）。 */
+export function getStoredAuthToken(): string {
+  try {
+    return (localStorage.getItem(AUTH_TOKEN_KEY) ?? '').trim()
+  } catch {
+    return ''
+  }
+}
+
+/** 保存访问口令到浏览器本地存储。 */
+export function setStoredAuthToken(token: string): void {
+  try {
+    const trimmed = token.trim()
+    if (trimmed.length > 0) localStorage.setItem(AUTH_TOKEN_KEY, trimmed)
+    else localStorage.removeItem(AUTH_TOKEN_KEY)
+  } catch {
+    // 忽略隐私模式存储限制。
+  }
+}
+
+/** 清除浏览器本地保存的访问口令（退出锁定）。 */
+export function clearStoredAuthToken(): void {
+  try {
+    localStorage.removeItem(AUTH_TOKEN_KEY)
+  } catch {
+    // 忽略异常。
+  }
+}
+
+/**
+ * 若当前地址栏携带 `?token=...`，立即存入 `localStorage` 并通过 `history.replaceState`
+ * 从地址栏剥离 `token` 参数（避免截图或复制网址时意外泄露口令）。
+ */
+export function bootstrapAuthTokenFromUrl(): string {
+  try {
+    const url = new URL(window.location.href)
+    const tokenFromUrl = (url.searchParams.get('token') ?? '').trim()
+    if (tokenFromUrl.length > 0) {
+      setStoredAuthToken(tokenFromUrl)
+      url.searchParams.delete('token')
+      window.history.replaceState(null, '', url.toString())
+      return tokenFromUrl
+    }
+  } catch {
+    // 忽略异常。
+  }
+  return getStoredAuthToken()
+}
+
+/**
+ * 局域网服务 URL 自适应重写：
+ * 当浏览器通过非回环局域网主机（如 `192.168.x.x` 或 `*.local`）打开面板时，
+ * 自动将服务卡片上的 `localhost` / `127.0.0.1` / `0.0.0.0` 链接映射为当前访问的局域网主机名。
+ */
+export function resolveDisplayServiceUrl(rawUrl: string): {
+  href: string
+  label: string
+  rewritten: boolean
+} {
+  try {
+    const pageHost = window.location.hostname
+    const isPageLoopback = pageHost === '127.0.0.1' || pageHost === 'localhost' || pageHost === '::1' || pageHost === '[::1]'
+    if (!isPageLoopback && pageHost.length > 0) {
+      const parsed = new URL(rawUrl)
+      const h = parsed.hostname.toLowerCase()
+      if (h === '127.0.0.1' || h === 'localhost' || h === '0.0.0.0' || h === '::1' || h === '[::1]') {
+        parsed.hostname = pageHost
+        const href = parsed.toString().replace(/\/$/, '')
+        return {
+          href,
+          label: href.replace(/^https?:\/\//, ''),
+          rewritten: true,
+        }
+      }
+    }
+  } catch {
+    // 非法 URL 原样回退。
+  }
+  return {
+    href: rawUrl,
+    label: rawUrl.replace(/^https?:\/\//, ''),
+    rewritten: false,
+  }
+}
+
+async function request<T>(method: string, path: string, body?: unknown, skipAuth = false): Promise<T> {
+  const token = skipAuth ? '' : getStoredAuthToken()
   const res = await fetch(path, {
     method,
     headers: {
       accept: 'application/json',
       ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+      ...(token.length > 0 ? { authorization: `Bearer ${token}` } : {}),
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
     cache: 'no-store',
@@ -35,6 +125,10 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 }
 
 export const api = {
+  getAuthStatus(): Promise<AuthStatus> {
+    return request<AuthStatus>('GET', '/api/auth/status', undefined, true)
+  },
+
   getState(params: { root?: string; refresh?: boolean; auto?: boolean } = {}): Promise<FullStateSnapshot> {
     const q = new URLSearchParams()
     if (params.root) q.set('root', params.root)
@@ -114,6 +208,8 @@ export const api = {
       manager?: PackageManagerId | null
       workingDirectory?: string | null
       launchFrom?: LaunchFrom | null
+      envFile?: string | null
+      env?: Record<string, string> | null
     },
   ): Promise<{ ok: boolean }> {
     return request('POST', '/api/projects/settings', { root, projectId, ...patch })
@@ -121,7 +217,13 @@ export const api = {
 
   saveOrchestration(
     root: string,
-    input: { id?: string; name: string; items: Array<{ projectId: string; taskId?: string | null }>; autoStart?: boolean },
+    input: {
+      id?: string
+      name: string
+      items: Array<{ projectId: string; taskId?: string | null; waitReady?: boolean }>
+      autoStart?: boolean
+      readyTimeoutSec?: number
+    },
   ): Promise<{ orchestrations: FullStateSnapshot['workspace'] }> {
     return request('POST', '/api/orchestrations/save', { root, ...input })
   },
@@ -130,7 +232,14 @@ export const api = {
     return request('POST', '/api/orchestrations/delete', { root, id })
   },
 
-  startOrchestration(root: string, id: string): Promise<{ started: RunSnapshot[]; failed: Array<{ projectId: string; message: string }> }> {
+  startOrchestration(
+    root: string,
+    id: string,
+  ): Promise<{
+    started: RunSnapshot[]
+    failed: Array<{ projectId: string; message: string }>
+    skipped?: Array<{ projectId: string; reason: string }>
+  }> {
     return request('POST', '/api/orchestrations/start', { root, id })
   },
 
@@ -162,7 +271,9 @@ export function subscribeEvents(
   onEvent: (event: PrunEvent) => void,
   onStatus?: (connected: boolean) => void,
 ): () => void {
-  const source = new EventSource('/events')
+  const token = getStoredAuthToken()
+  const eventsUrl = token.length > 0 ? `/events?token=${encodeURIComponent(token)}` : '/events'
+  const source = new EventSource(eventsUrl)
   const eventTypes: PrunEvent['type'][] = [
     'run:updated',
     'run:log',

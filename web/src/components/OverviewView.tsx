@@ -8,6 +8,7 @@ import {
   Terminal,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
+import { resolveDisplayServiceUrl } from '../lib/api'
 import type { GlobalOverview, RunSnapshot } from '../types'
 import { StatusBadge, formatElapsed } from './StatusBadge'
 
@@ -287,17 +288,21 @@ function RunRow({
               :{run.ports.join(', :')}
             </span>
           ) : null}
-          {run.url ? (
-            <a
-              href={run.url}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 text-xs text-indigo-600 hover:underline dark:text-indigo-400"
-            >
-              {run.url.replace(/^https?:\/\//, '')}
-              <ExternalLink className="h-3 w-3" />
-            </a>
-          ) : null}
+          {run.url ? (() => {
+            const display = resolveDisplayServiceUrl(run.url)
+            return (
+              <a
+                href={display.href}
+                target="_blank"
+                rel="noreferrer"
+                title={display.rewritten ? `已自动适配局域网地址（原：${run.url}）` : run.url}
+                className="inline-flex items-center gap-1 text-xs text-indigo-600 hover:underline dark:text-indigo-400"
+              >
+                {display.label}
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            )
+          })() : null}
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-500">
           <span>{run.rootName}</span>

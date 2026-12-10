@@ -35,6 +35,8 @@ export interface PrunPaths {
   readonly auditLogFile: string
   /** CLI 自动更新检查缓存与限流冷却状态文件。 */
   readonly updateState: string
+  /** 局域网模式自动生成的持久化访问令牌文件（权限 `0o600`）。 */
+  readonly lanToken: string
 }
 
 /**
@@ -77,6 +79,7 @@ export function getPrunPaths(overrideHome?: string): PrunPaths {
     historyFile: join(logsDir, 'history.jsonl'),
     auditLogFile: join(logsDir, 'audit.jsonl'),
     updateState: join(home, 'update-state.json'),
+    lanToken: join(home, 'lan-token'),
   }
 }
 
