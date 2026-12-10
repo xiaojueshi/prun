@@ -20,7 +20,7 @@ import { mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import * as os from 'node:os'
 import { dirname, join, parse, resolve } from 'node:path'
 import { PrunCore, RunnerError, type FullStateSnapshot } from '../core/index.ts'
-import type { PackageManagerId, PrunEvent } from '../core/types.ts'
+import type { PackageManagerId, PrunEvent, WorkspaceDefaultsPatch } from '../core/types.ts'
 import { EMBEDDED_UI_ASSETS } from '../generated/ui-assets.ts'
 import { createPrunMcpServer } from '../mcp/tools.ts'
 import {
@@ -515,14 +515,29 @@ async function handleApiRequest(req: Request, url: URL, ctx: ApiContext): Promis
     const body = await readJsonBody(req)
     const root = String(body.root ?? '').trim()
     if (root.length === 0) throw new RunnerError(400, 'invalid-root', '缺少 root 参数')
+    const defaultsPatch: WorkspaceDefaultsPatch | null | undefined = body.defaults === null
+      ? null
+      : body.defaults !== undefined && typeof body.defaults === 'object' && !Array.isArray(body.defaults)
+        ? (body.defaults as WorkspaceDefaultsPatch)
+        : undefined
     const workspaces = await core.store.updateWorkspace(root, {
       name: typeof body.name === 'string' ? body.name : undefined,
       pinned: typeof body.pinned === 'boolean' ? body.pinned : undefined,
       scanDepth: body.scanDepth === null || typeof body.scanDepth === 'number' ? body.scanDepth : undefined,
+      defaults: defaultsPatch,
     })
     core.scanner.invalidate(root)
     core.runner.emit({ type: 'workspaces:updated', workspaces })
+    core.runner.emit({ type: 'workspace:changed', root })
     return jsonResponse(200, { workspaces })
+  }
+  if (method === 'POST' && path === '/api/workspaces/reset-projects') {
+    const body = await readJsonBody(req)
+    const root = requireRoot(body.root)
+    const cleared = await core.store.clearWorkspaceProjectSettings(root)
+    core.scanner.invalidate(root)
+    core.runner.emit({ type: 'workspace:changed', root })
+    return jsonResponse(200, { ok: true, root, cleared })
   }
   if (method === 'DELETE' && path === '/api/workspaces') {
     const body = await readJsonBody(req)
@@ -639,6 +654,11 @@ async function handleApiRequest(req: Request, url: URL, ctx: ApiContext): Promis
         : body.env !== undefined && typeof body.env === 'object' && !Array.isArray(body.env)
           ? (body.env as Record<string, string>)
           : undefined,
+      toolVersions: body.toolVersions === null
+        ? null
+        : body.toolVersions !== undefined && typeof body.toolVersions === 'object' && !Array.isArray(body.toolVersions)
+          ? (body.toolVersions as Record<string, string>)
+          : undefined,
     })
     core.scanner.invalidate(root)
     core.runner.emit({ type: 'workspace:changed', root })
@@ -690,6 +710,62 @@ async function handleApiRequest(req: Request, url: URL, ctx: ApiContext): Promis
     return jsonResponse(200, { ...result, overview: await core.runner.buildOverview() })
   }
 
+  // 运行环境管理（自定义路径、本地自动发现、prun 全局默认与可选 mise 融合）
+  if (method === 'GET' && path === '/api/runtimes') {
+    const refresh = url.searchParams.get('refresh') === '1'
+    return jsonResponse(200, await core.runtime.getOverview({ refresh }))
+  }
+
+  if (method === 'POST' && path === '/api/runtimes/custom') {
+    const body = await readJsonBody(req)
+    const result = await core.runtime.addCustomRuntime({
+      tool: String(body.tool ?? ''),
+      path: String(body.path ?? ''),
+      label: typeof body.label === 'string' ? body.label : undefined,
+    })
+    core.scanner.invalidate()
+    core.runner.emit({ type: 'tools:updated', dir: result.record.homePath })
+    return jsonResponse(200, result)
+  }
+
+  if (method === 'DELETE' && path === '/api/runtimes/custom') {
+    const body = await readJsonBody(req)
+    const id = String(body.id ?? url.searchParams.get('id') ?? '').trim()
+    if (id.length === 0) throw new RunnerError(400, 'invalid-runtime', '缺少自定义运行环境 id')
+    const overview = await core.runtime.removeCustomRuntime(id)
+    core.scanner.invalidate()
+    core.runner.emit({ type: 'tools:updated', dir: '' })
+    return jsonResponse(200, { ok: true, overview })
+  }
+
+  if (method === 'POST' && path === '/api/runtimes/default') {
+    const body = await readJsonBody(req)
+    const tool = String(body.tool ?? '')
+    const spec = typeof body.spec === 'string' ? body.spec : null
+    const overview = await core.runtime.setPrunDefault(tool, spec)
+    core.scanner.invalidate()
+    core.runner.emit({ type: 'tools:updated', dir: '' })
+    return jsonResponse(200, { ok: true, overview })
+  }
+
+  if (method === 'POST' && path === '/api/runtimes/install') {
+    const body = await readJsonBody(req)
+    const tool = String(body.tool ?? '').trim()
+    const version = String(body.version ?? '').trim()
+    const logs: string[] = []
+    await core.mise.installToolVersion(tool, version, (chunk) => logs.push(chunk))
+    core.runtime.invalidate()
+    core.scanner.invalidate()
+    core.runner.emit({ type: 'tools:updated', dir: '' })
+    return jsonResponse(200, {
+      ok: true,
+      tool,
+      version,
+      output: logs.join(''),
+      overview: await core.runtime.getOverview({ refresh: true }),
+    })
+  }
+
   // mise 工具链（支持工作区根或任意子项目目录）
   if (method === 'GET' && path === '/api/mise') {
     const dir = requireRoot(url.searchParams.get('dir') ?? url.searchParams.get('root'))
@@ -712,6 +788,7 @@ async function handleApiRequest(req: Request, url: URL, ctx: ApiContext): Promis
       version: String(body.version ?? ''),
       scope: body.scope === 'project' ? 'project' : 'global',
     })
+    core.runtime.invalidate()
     core.scanner.invalidate()
     core.runner.emit({ type: 'tools:updated', dir })
     return jsonResponse(200, { ...res, tools: await core.mise.listTools(dir, { refresh: true }) })
@@ -724,6 +801,7 @@ async function handleApiRequest(req: Request, url: URL, ctx: ApiContext): Promis
       dir,
       tool: String(body.tool ?? ''),
     })
+    core.runtime.invalidate()
     core.scanner.invalidate()
     core.runner.emit({ type: 'tools:updated', dir })
     return jsonResponse(200, { ...res, tools: await core.mise.listTools(dir, { refresh: true }) })

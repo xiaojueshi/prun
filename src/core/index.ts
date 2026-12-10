@@ -18,15 +18,24 @@ import { LogManager } from './logs.ts'
 import { MiseManager } from './mise.ts'
 import { Orchestrator } from './orchestrator.ts'
 import { ServiceRunner } from './runner.ts'
+import { RuntimeManager } from './runtime.ts'
 import { WorkspaceScanner } from './scanner.ts'
 import { PrunStore } from './store.ts'
-import type { ExecutableProbeResult, GlobalOverview, OrchestrationView, ProjectDescriptor, WorkspaceRecord } from './types.ts'
+import type {
+  ExecutableProbeResult,
+  GlobalOverview,
+  OrchestrationView,
+  ProjectDescriptor,
+  WorkspaceDefaults,
+  WorkspaceRecord,
+} from './types.ts'
 
 export * from './env.ts'
 export * from './logs.ts'
 export * from './mise.ts'
 export * from './orchestrator.ts'
 export * from './runner.ts'
+export * from './runtime.ts'
 export * from './scanner.ts'
 export * from './store.ts'
 export * from './toolchains/index.ts'
@@ -39,8 +48,10 @@ export interface FullStateSnapshot {
   readonly workspace: {
     readonly root: string
     readonly name: string
+    readonly pinned: boolean
     readonly scannedAt: number
     readonly depth: number
+    readonly defaults: WorkspaceDefaults
     readonly projects: readonly ProjectDescriptor[]
     readonly orchestrations: readonly OrchestrationView[]
   } | null
@@ -65,6 +76,7 @@ export class PrunCore {
   readonly supervisor: ProcessSupervisor
   readonly store: PrunStore
   readonly mise: MiseManager
+  readonly runtime: RuntimeManager
   readonly scanner: WorkspaceScanner
   readonly logs: LogManager
   readonly runner: ServiceRunner
@@ -85,9 +97,15 @@ export class PrunCore {
     })
     this.store = new PrunStore(this.paths)
     this.mise = new MiseManager(this.adapter.platform)
+    this.runtime = new RuntimeManager({
+      configFile: this.paths.runtimes,
+      mise: this.mise,
+      platform: this.adapter.platform,
+    })
     this.scanner = new WorkspaceScanner({
       store: this.store,
       mise: this.mise,
+      runtime: this.runtime,
       platform: this.adapter,
     })
     this.logs = new LogManager(this.paths)
@@ -96,6 +114,7 @@ export class PrunCore {
       store: this.store,
       scanner: this.scanner,
       mise: this.mise,
+      runtime: this.runtime,
       logs: this.logs,
       stopGraceMs: options.stopGraceMs,
       readyGraceMs: options.readyGraceMs,
@@ -177,8 +196,10 @@ export class PrunCore {
       workspace: {
         root: scan.root,
         name: wsInfo?.name ?? scan.root,
+        pinned: wsInfo?.pinned === true,
         scannedAt: scan.scannedAt,
         depth: scan.depth,
+        defaults: wsInfo?.defaults ?? {},
         projects,
         orchestrations,
       },

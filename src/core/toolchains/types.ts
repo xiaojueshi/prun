@@ -8,7 +8,15 @@
  */
 
 import type { PlatformAdapter } from '../../supervisor/platform.ts'
-import type { LaunchFrom, PackageManagerId, ProjectKind, ProjectRole, ProjectSetting, TaskMode } from '../types.ts'
+import type {
+  LaunchFrom,
+  PackageManagerId,
+  ProjectKind,
+  ProjectRole,
+  ProjectSetting,
+  TaskMode,
+  WorkspaceDefaults,
+} from '../types.ts'
 
 /** 扫描时永不进入的目录（依赖、版本库、构建产物、语言缓存、日志目录）。 */
 export const IGNORED_DIRECTORIES: ReadonlySet<string> = new Set([
@@ -43,7 +51,9 @@ export interface ToolchainDescribeContext {
   readonly aggregator: AggregatorContext | null
   /** 该项目对应的持久化用户设置（可能为空）。 */
   readonly setting?: ProjectSetting
-  /** 前端包管理器覆盖（便捷字段，等价于 `setting?.manager`）。 */
+  /** 工作区级默认配置（供向下继承，单项目设置优先）。 */
+  readonly workspaceDefaults?: WorkspaceDefaults
+  /** 前端包管理器覆盖（便捷字段，优先级：单项目 > 工作区默认）。 */
   readonly manager?: PackageManagerId
   /** 平台适配器（用于跨平台包装器脚本前缀处理）。 */
   readonly platform: PlatformAdapter

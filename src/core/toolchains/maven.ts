@@ -54,12 +54,15 @@ function parseMavenModules(text: string): string[] {
   return result
 }
 
-/** 检测目录内是否存在 `bootstrap.yaml` 或 `bootstrap.yml`。 */
-function hasBootstrapConfig(dir: string, names?: ReadonlySet<string>): boolean {
-  if (names !== undefined) {
-    return names.has('bootstrap.yaml') || names.has('bootstrap.yml')
-  }
-  return existsSync(join(dir, 'bootstrap.yaml')) || existsSync(join(dir, 'bootstrap.yml'))
+/** 检测目录（含 Maven 子模块 `src/main/resources`）是否存在 `bootstrap.yaml` 或 `bootstrap.yml`。 */
+function hasBootstrapConfig(dir: string, names?: ReadonlySet<string>, includeResources = false): boolean {
+  const inDir = names !== undefined
+    ? names.has('bootstrap.yaml') || names.has('bootstrap.yml')
+    : existsSync(join(dir, 'bootstrap.yaml')) || existsSync(join(dir, 'bootstrap.yml'))
+  if (inDir) return true
+  if (!includeResources) return false
+  const resDir = join(dir, 'src', 'main', 'resources')
+  return existsSync(join(resDir, 'bootstrap.yaml')) || existsSync(join(resDir, 'bootstrap.yml'))
 }
 
 /**
@@ -74,7 +77,7 @@ export const mavenToolchain: ToolchainAdapter = {
     return names.has('pom.xml')
   },
 
-  async describe({ dir, names, aggregator, setting, platform }): Promise<ProjectDraft | null> {
+  async describe({ dir, names, aggregator, setting, workspaceDefaults, platform }): Promise<ProjectDraft | null> {
     let text: string
     try {
       text = await readFile(join(dir, 'pom.xml'), 'utf8')
@@ -102,10 +105,22 @@ export const mavenToolchain: ToolchainAdapter = {
     const canLaunchFromAggregator = inside !== null
       && (inside.wrapper !== null || inside.hasBootstrapYaml)
 
-    // 遵循 ADR-0002：默认一律以项目/模块自身目录为 cwd，仅当用户显式开启 aggregator 模式时从聚合根启动。
-    const effectiveLaunchFrom: LaunchFrom = inside !== null && setting?.launchFrom === 'aggregator'
-      ? 'aggregator'
-      : 'project'
+    // 遵循 ADR-0002 & ADR-0006 三层优先级判定：
+    // 1. 单项目显式设置（setting.launchFrom）
+    // 2. 工作区级策略（workspaceDefaults.launchFrom: 'project' | 'aggregator'）
+    // 3. auto 智能推断：聚合根存在 bootstrap.yaml/yml 且子模块自身及 src/main/resources 均无 bootstrap.* 时自动 aggregator，否则 project。
+    const moduleHasOwnBootstrap = hasBootstrapConfig(dir, names, true)
+    const autoInferredAggregator = inside !== null && inside.hasBootstrapYaml && !moduleHasOwnBootstrap
+    const workspaceLaunch = workspaceDefaults?.launchFrom
+    const effectiveLaunchFrom: LaunchFrom = inside === null
+      ? 'project'
+      : setting?.launchFrom !== undefined
+        ? setting.launchFrom
+        : workspaceLaunch === 'aggregator' || workspaceLaunch === 'project'
+          ? workspaceLaunch
+          : autoInferredAggregator
+            ? 'aggregator'
+            : 'project'
 
     // 即使在默认的 project 模式下，若模块目录无 mvnw，仍向上复用聚合根的 mvnw 以锁定 Maven 版本。
     const wrapper = ownWrapper ?? inside?.wrapper ?? null
@@ -235,6 +250,7 @@ export const mavenToolchain: ToolchainAdapter = {
         springBoot: boot,
         wrapper: wrapper !== null,
         launchFrom: effectiveLaunchFrom,
+        autoInferredAggregator,
         canLaunchFromAggregator,
         aggregatorDir: inside?.dir ?? null,
         aggregatorHasBootstrapYaml: inside?.hasBootstrapYaml ?? false,

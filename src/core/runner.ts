@@ -27,6 +27,7 @@ import {
   type LogManager,
 } from './logs.ts'
 import type { MiseManager } from './mise.ts'
+import type { RuntimeManager } from './runtime.ts'
 import { findProjectByQuery, type WorkspaceScanner } from './scanner.ts'
 import type { PrunStore } from './store.ts'
 import { IGNORED_DIRECTORIES } from './toolchains/types.ts'
@@ -93,6 +94,7 @@ export interface ServiceRunnerOptions {
   readonly store: PrunStore
   readonly scanner: WorkspaceScanner
   readonly mise: MiseManager
+  readonly runtime?: RuntimeManager
   readonly logs: LogManager
   readonly stopGraceMs?: number
   readonly readyGraceMs?: number
@@ -143,6 +145,7 @@ export class ServiceRunner {
   private readonly store: PrunStore
   private readonly scanner: WorkspaceScanner
   private readonly mise: MiseManager
+  private readonly runtime?: RuntimeManager
   private readonly logs: LogManager
   private readonly stopGraceMs: number
   private readonly readyGraceMs: number
@@ -161,6 +164,7 @@ export class ServiceRunner {
     this.store = options.store
     this.scanner = options.scanner
     this.mise = options.mise
+    this.runtime = options.runtime
     this.logs = options.logs
     this.stopGraceMs = options.stopGraceMs ?? 5000
     this.readyGraceMs = options.readyGraceMs ?? DEFAULT_READY_GRACE_MS
@@ -337,7 +341,23 @@ export class ServiceRunner {
     }
 
     const runCwd = task.cwd || project.launchCwd || project.path
-    const runtimeEnv = await this.mise.getRuntimeEnv(runCwd)
+    const workspaces = await this.store.listWorkspaces()
+    const wsDefaults = workspaces.find((w) => w.root === root)?.defaults
+
+    let workspaceEnvOverrides: Record<string, string> = {}
+    if (wsDefaults?.envFile || wsDefaults?.env) {
+      try {
+        workspaceEnvOverrides = await loadProjectEnvOverrides({
+          projectDir: root,
+          launchCwd: runCwd,
+          envFile: wsDefaults.envFile,
+          env: wsDefaults.env,
+        })
+      } catch (error) {
+        throw new RunnerError(400, 'invalid-env-file', `工作区环境变量加载失败：${errorMessage(error)}`)
+      }
+    }
+
     let projectEnvOverrides: Record<string, string>
     try {
       projectEnvOverrides = await loadProjectEnvOverrides({
@@ -348,19 +368,6 @@ export class ServiceRunner {
       })
     } catch (error) {
       throw new RunnerError(400, 'invalid-env-file', errorMessage(error))
-    }
-    const spawnEnv: Record<string, string> = {
-      ...runtimeEnv,
-      ...projectEnvOverrides,
-    }
-    const executable = this.mise.resolveExecutable(task.argv[0] ?? '', spawnEnv)
-    if (executable === null) {
-      throw new RunnerError(
-        409,
-        'toolchain-missing',
-        `找不到可执行文件：${task.argv[0] ?? ''}`,
-        { command: task.argv[0] },
-      )
     }
 
     const runId = randomUUID()
@@ -412,6 +419,58 @@ export class ServiceRunner {
     })
     run.logStream = logStream
     this.runs.set(runId, run)
+
+    // 解析运行时版本覆盖（支持自定义路径、本机多源自动发现及 mise 按需自动下载，下载日志实时入流）。
+    const encoder = new TextEncoder()
+    let runtimeEnv: Record<string, string> | undefined
+    try {
+      if (this.runtime !== undefined) {
+        const resolvedRt = await this.runtime.resolveRuntimeEnv({
+          cwd: runCwd,
+          workspaceToolVersions: wsDefaults?.toolVersions,
+          projectToolVersions: project.toolVersions,
+          autoInstall: true,
+          strict: true,
+          onInstallOutput: (chunk) => logStream.pushBytes('o', encoder.encode(chunk)),
+        })
+        runtimeEnv = resolvedRt.env
+      } else {
+        runtimeEnv = await this.mise.getRuntimeEnv(runCwd)
+      }
+    } catch (error) {
+      const msg = errorMessage(error)
+      run.endedAt = Date.now()
+      run.status = 'failed'
+      run.error = msg
+      run.errorSummary = msg
+      run.errorKind = 'spawn'
+      await logStream.close()
+      this.runs.delete(runId)
+      throw new RunnerError(409, 'runtime-missing', msg)
+    }
+
+    const spawnEnv: Record<string, string> = {
+      ...(runtimeEnv ?? {}),
+      ...workspaceEnvOverrides,
+      ...projectEnvOverrides,
+    }
+    const executable = this.mise.resolveExecutable(task.argv[0] ?? '', spawnEnv)
+    if (executable === null) {
+      const msg = `找不到可执行文件：${task.argv[0] ?? ''}`
+      run.endedAt = Date.now()
+      run.status = 'failed'
+      run.error = msg
+      run.errorSummary = msg
+      run.errorKind = 'spawn'
+      await logStream.close()
+      this.runs.delete(runId)
+      throw new RunnerError(
+        409,
+        'toolchain-missing',
+        msg,
+        { command: task.argv[0] },
+      )
+    }
 
     let handle: ManagedProcess
     try {

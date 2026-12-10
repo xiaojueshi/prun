@@ -28,11 +28,37 @@ export type RunStatus =
   | 'exited'
   | 'failed'
 
-/** Maven 多模块启动目录模式：默认模块自身目录，或一键切换为聚合根。 */
+/** Maven 多模块启动目录模式：模块自身目录，或从聚合根启动。 */
 export type LaunchFrom = 'project' | 'aggregator'
+
+/** 工作区级 Maven 多模块启动策略（`auto` 按聚合根是否含 `bootstrap.yaml` 智能推断）。 */
+export type WorkspaceLaunchStrategy = 'auto' | LaunchFrom
 
 /** 支持手动覆盖的前端包管理器标识。 */
 export type PackageManagerId = 'bun' | 'pnpm' | 'npm' | 'yarn'
+
+/** 工作区级默认项目配置（向下继承给未显式覆盖的所有项目，单项目设置优先）。 */
+export interface WorkspaceDefaults {
+  /** 工作区默认 Maven 多模块启动策略（默认 `'auto'`）。 */
+  readonly launchFrom?: WorkspaceLaunchStrategy
+  /** 工作区默认前端包管理器。 */
+  readonly manager?: PackageManagerId
+  /** 工作区共享环境变量文件路径（相对工作区或绝对路径）。 */
+  readonly envFile?: string
+  /** 工作区共享环境变量键值对（`系统 < 工作区 envFile < 工作区 env < 项目 envFile < 项目 env`）。 */
+  readonly env?: Readonly<Record<string, string>>
+  /** 工作区默认运行依赖版本（如 `{ java: "21", node: "20" }` 或自定义目录路径）。 */
+  readonly toolVersions?: Readonly<Record<string, string>>
+}
+
+/** 工作区级默认配置更新补丁（显式传 `null` 表示清除覆盖）。 */
+export interface WorkspaceDefaultsPatch {
+  readonly launchFrom?: WorkspaceLaunchStrategy | null
+  readonly manager?: PackageManagerId | null
+  readonly envFile?: string | null
+  readonly env?: Readonly<Record<string, string>> | null
+  readonly toolVersions?: Readonly<Record<string, string>> | null
+}
 
 /** 单条工作区持久化注册信息。 */
 export interface WorkspaceRecord {
@@ -48,6 +74,8 @@ export interface WorkspaceRecord {
   readonly lastAccessedAt: number
   /** 可选的工作区级目录扫描深度（1–8）。 */
   readonly scanDepth?: number
+  /** 可选的工作区级默认配置（向下继承给全部项目）。 */
+  readonly defaults?: WorkspaceDefaults
 }
 
 /** 单个项目的用户持久化设置。 */
@@ -60,12 +88,14 @@ export interface ProjectSetting {
   readonly manager?: PackageManagerId
   /** 自定义覆盖的启动工作目录（绝对路径或相对项目路径）。 */
   readonly workingDirectory?: string
-  /** Maven 多模块启动位置：`project`（默认）或 `aggregator`。 */
+  /** Maven 多模块启动位置：`project` 或 `aggregator`。 */
   readonly launchFrom?: LaunchFrom
   /** 显式指定的 `.env` 文件路径（绝对路径或相对项目路径）。 */
   readonly envFile?: string
   /** 项目级自定义环境变量键值对（覆盖系统环境与 `envFile`）。 */
   readonly env?: Readonly<Record<string, string>>
+  /** 项目级运行依赖版本覆盖（如 `{ java: "8" }`、自定义条目 ID 或本地路径）。 */
+  readonly toolVersions?: Readonly<Record<string, string>>
 }
 
 /** 项目设置更新补丁（显式传 `null` 表示清除该项覆盖）。 */
@@ -77,6 +107,7 @@ export interface ProjectSettingPatch {
   readonly launchFrom?: LaunchFrom | null
   readonly envFile?: string | null
   readonly env?: Readonly<Record<string, string>> | null
+  readonly toolVersions?: Readonly<Record<string, string>> | null
 }
 
 /** 单个可执行任务描述（附带实时工具链可用性）。 */
@@ -137,12 +168,18 @@ export interface ProjectDescriptor {
   readonly workingDirectory: string | null
   /** 当前生效的 Maven 启动目录模式。 */
   readonly launchFrom: LaunchFrom
+  /** 单项目显式覆盖的 `launchFrom`（未单独覆盖时为 `null`，表示继承工作区或自动推断）。 */
+  readonly launchFromOverride: LaunchFrom | null
   /** 该项目默认启动工作目录。 */
   readonly launchCwd: string
   /** 项目显式指定的环境变量文件路径（未配置时为 `null`）。 */
   readonly envFile: string | null
   /** 项目级自定义环境变量键值对。 */
   readonly env: Readonly<Record<string, string>>
+  /** 项目级显式配置的运行依赖版本覆盖。 */
+  readonly toolVersions: Readonly<Record<string, string>>
+  /** 经 `prun默认 < 工作区默认 < 单项目覆盖` 合并后实际生效的运行依赖版本表。 */
+  readonly effectiveToolVersions: Readonly<Record<string, string>>
   /** 长驻服务任务数量。 */
   readonly serviceTaskCount: number
   /** 主任务是否就绪可启动。 */

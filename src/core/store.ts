@@ -12,6 +12,7 @@ import { chmod, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs
 import { basename, dirname, join, resolve } from 'node:path'
 import type { PrunPaths } from '../shared/paths.ts'
 import { sanitizeEnvMap } from './env.ts'
+import { sanitizeToolVersions } from './runtime.ts'
 import type {
   LaunchFrom,
   OrchestrationItem,
@@ -19,6 +20,9 @@ import type {
   PackageManagerId,
   ProjectSetting,
   ProjectSettingPatch,
+  WorkspaceDefaults,
+  WorkspaceDefaultsPatch,
+  WorkspaceLaunchStrategy,
   WorkspaceRecord,
 } from './types.ts'
 
@@ -110,12 +114,13 @@ export class PrunStore {
         scanDepth: options.scanDepth !== undefined
           ? clampInt(options.scanDepth, 1, 8, 4)
           : existing?.scanDepth,
+        ...(existing?.defaults !== undefined ? { defaults: existing.defaults } : {}),
       }
       const nextList = sortWorkspaces([
         ...current.filter((entry) => entry.root !== normalized),
         nextRecord,
       ])
-      await writeJsonAtomic(this.paths.workspaces, { version: 1, workspaces: nextList })
+      await writeJsonAtomic(this.paths.workspaces, { version: 1, workspaces: nextList }, 0o600)
       this.workspacesCache = nextList
       result = nextRecord
     })
@@ -123,7 +128,7 @@ export class PrunStore {
   }
 
   /**
-   * 更新工作区的置顶状态、名称或扫描深度。
+   * 更新工作区的置顶状态、名称、扫描深度或工作区级默认配置。
    *
    * @param root 工作区路径
    * @param patch 更新字段
@@ -131,7 +136,12 @@ export class PrunStore {
    */
   async updateWorkspace(
     root: string,
-    patch: { name?: string; pinned?: boolean; scanDepth?: number | null },
+    patch: {
+      name?: string
+      pinned?: boolean
+      scanDepth?: number | null
+      defaults?: WorkspaceDefaultsPatch | null
+    },
   ): Promise<WorkspaceRecord[]> {
     const normalized = resolve(root)
     let updated: WorkspaceRecord[] = []
@@ -140,6 +150,18 @@ export class PrunStore {
       const nextList = sortWorkspaces(
         current.map((entry) => {
           if (entry.root !== normalized) return entry
+          let nextDefaults = entry.defaults
+          if (patch.defaults === null) {
+            nextDefaults = undefined
+          } else if (patch.defaults !== undefined) {
+            const merged: Record<string, unknown> = { ...(entry.defaults ?? {}) }
+            for (const [key, val] of Object.entries(patch.defaults)) {
+              if (val === null || val === undefined) delete merged[key]
+              else merged[key] = val
+            }
+            const clean = sanitizeWorkspaceDefaults(merged)
+            nextDefaults = Object.keys(clean).length > 0 ? clean : undefined
+          }
           return {
             ...entry,
             name: typeof patch.name === 'string' && patch.name.trim().length > 0
@@ -151,10 +173,11 @@ export class PrunStore {
               : typeof patch.scanDepth === 'number'
                 ? clampInt(patch.scanDepth, 1, 8, 4)
                 : entry.scanDepth,
+            ...(nextDefaults !== undefined ? { defaults: nextDefaults } : { defaults: undefined }),
           }
         }),
       )
-      await writeJsonAtomic(this.paths.workspaces, { version: 1, workspaces: nextList })
+      await writeJsonAtomic(this.paths.workspaces, { version: 1, workspaces: nextList }, 0o600)
       this.workspacesCache = nextList
       updated = [...nextList]
     })
@@ -173,7 +196,7 @@ export class PrunStore {
     await this.enqueueWrite(this.paths.workspaces, async () => {
       const current = await this.readWorkspacesFromDisk()
       const nextList = current.filter((entry) => entry.root !== normalized)
-      await writeJsonAtomic(this.paths.workspaces, { version: 1, workspaces: nextList })
+      await writeJsonAtomic(this.paths.workspaces, { version: 1, workspaces: nextList }, 0o600)
       this.workspacesCache = nextList
       remaining = [...nextList]
     })
@@ -247,6 +270,27 @@ export class PrunStore {
     })
 
     return saved
+  }
+
+  /**
+   * 批量清空指定工作区内所有单项目设置覆盖，使其统一回归工作区默认与自动推断。
+   *
+   * @param root 工作区路径
+   * @returns 本次被清空的项目设置数量
+   */
+  async clearWorkspaceProjectSettings(root: string): Promise<number> {
+    const normalized = resolve(root)
+    const file = this.settingsFile(normalized)
+    let clearedCount = 0
+
+    await this.enqueueWrite(file, async () => {
+      const current = await this.loadProjectSettings(normalized)
+      clearedCount = Object.keys(current).length
+      await writeJsonAtomic(file, { version: 1, root: normalized, projects: {} }, 0o600)
+      this.settingsCache.set(normalized, {})
+    })
+
+    return clearedCount
   }
 
   // ---------------------------------------------------------------- 编排
@@ -414,6 +458,41 @@ async function writeJsonAtomic(filePath: string, data: unknown, mode?: number): 
   }
 }
 
+/** 清洗工作区级默认配置对象。 */
+function sanitizeWorkspaceDefaults(value: unknown): WorkspaceDefaults {
+  if (value === null || typeof value !== 'object') return {}
+  const raw = value as Record<string, unknown>
+  const out: {
+    launchFrom?: WorkspaceLaunchStrategy
+    manager?: PackageManagerId
+    envFile?: string
+    env?: Record<string, string>
+    toolVersions?: Record<string, string>
+  } = {}
+
+  if (raw.launchFrom === 'auto' || raw.launchFrom === 'project' || raw.launchFrom === 'aggregator') {
+    if (raw.launchFrom !== 'auto') out.launchFrom = raw.launchFrom
+  }
+  if (typeof raw.manager === 'string' && (PACKAGE_MANAGER_IDS as readonly string[]).includes(raw.manager)) {
+    out.manager = raw.manager as PackageManagerId
+  }
+  if (typeof raw.envFile === 'string') {
+    const ef = raw.envFile.trim()
+    if (ef.length > 0 && ef.length <= 500 && !ef.includes('\n') && !ef.includes('\0')) {
+      out.envFile = ef
+    }
+  }
+  if (raw.env !== null && typeof raw.env === 'object') {
+    const cleanEnv = sanitizeEnvMap(raw.env)
+    if (Object.keys(cleanEnv).length > 0) out.env = cleanEnv
+  }
+  if (raw.toolVersions !== null && typeof raw.toolVersions === 'object') {
+    const cleanVersions = sanitizeToolVersions(raw.toolVersions)
+    if (Object.keys(cleanVersions).length > 0) out.toolVersions = cleanVersions
+  }
+  return out
+}
+
 /** 清洗项目设置对象，仅保留合法非空字段。 */
 function sanitizeProjectSetting(value: unknown): ProjectSetting {
   if (value === null || typeof value !== 'object') return {}
@@ -426,6 +505,7 @@ function sanitizeProjectSetting(value: unknown): ProjectSetting {
     launchFrom?: LaunchFrom
     envFile?: string
     env?: Record<string, string>
+    toolVersions?: Record<string, string>
   } = {}
 
   if (typeof raw.defaultTaskId === 'string') {
@@ -460,6 +540,12 @@ function sanitizeProjectSetting(value: unknown): ProjectSetting {
     const cleanEnv = sanitizeEnvMap(raw.env)
     if (Object.keys(cleanEnv).length > 0) {
       out.env = cleanEnv
+    }
+  }
+  if (raw.toolVersions !== null && typeof raw.toolVersions === 'object') {
+    const cleanVersions = sanitizeToolVersions(raw.toolVersions)
+    if (Object.keys(cleanVersions).length > 0) {
+      out.toolVersions = cleanVersions
     }
   }
   return out

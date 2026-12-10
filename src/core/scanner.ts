@@ -14,6 +14,7 @@ import { readdir } from 'node:fs/promises'
 import { basename, join, relative, resolve } from 'node:path'
 import type { PlatformAdapter } from '../supervisor/platform.ts'
 import type { MiseManager } from './mise.ts'
+import type { RuntimeManager } from './runtime.ts'
 import type { PrunStore } from './store.ts'
 import {
   IGNORED_DIRECTORIES,
@@ -22,7 +23,7 @@ import {
   type AggregatorContext,
   type ToolchainAdapter,
 } from './toolchains/index.ts'
-import type { ProjectDescriptor, ProjectTask, WorkspaceScanResult } from './types.ts'
+import type { ProjectDescriptor, ProjectTask, WorkspaceDefaults, WorkspaceScanResult } from './types.ts'
 
 /** 默认目录扫描深度。 */
 export const DEFAULT_SCAN_DEPTH = 4
@@ -35,6 +36,7 @@ const SCAN_TTL_MS = 8000
 export interface WorkspaceScannerOptions {
   readonly store: PrunStore
   readonly mise: MiseManager
+  readonly runtime?: RuntimeManager
   readonly platform: PlatformAdapter
   readonly adapters?: readonly ToolchainAdapter[]
   readonly defaultScanDepth?: number
@@ -56,6 +58,7 @@ interface QueueItem {
 export class WorkspaceScanner {
   private readonly store: PrunStore
   private readonly mise: MiseManager
+  private readonly runtime?: RuntimeManager
   private readonly platform: PlatformAdapter
   private readonly adapters: readonly ToolchainAdapter[]
   private readonly defaultScanDepth: number
@@ -72,6 +75,7 @@ export class WorkspaceScanner {
   constructor(options: WorkspaceScannerOptions) {
     this.store = options.store
     this.mise = options.mise
+    this.runtime = options.runtime
     this.platform = options.platform
     this.adapters = options.adapters ?? TOOLCHAINS
     this.defaultScanDepth = options.defaultScanDepth ?? DEFAULT_SCAN_DEPTH
@@ -117,7 +121,7 @@ export class WorkspaceScanner {
     const wsRecord = workspaces.find((entry) => entry.root === normalized)
     const depth = clampInt(options.scanDepth ?? wsRecord?.scanDepth ?? this.defaultScanDepth, 1, 8, this.defaultScanDepth)
 
-    const task = this.executeScan(normalized, depth)
+    const task = this.executeScan(normalized, depth, wsRecord?.defaults)
       .then((value) => {
         this.cache.set(normalized, { at: Date.now(), value })
         return value
@@ -132,10 +136,16 @@ export class WorkspaceScanner {
     return task
   }
 
-  private async executeScan(root: string, scanDepth: number): Promise<WorkspaceScanResult> {
+  private async executeScan(
+    root: string,
+    scanDepth: number,
+    workspaceDefaults?: WorkspaceDefaults,
+  ): Promise<WorkspaceScanResult> {
     const projects: ProjectDescriptor[] = []
     const seenProjectIds = new Set<string>()
     const settings = await this.store.loadProjectSettings(root)
+    const runtimeConfig = this.runtime !== undefined ? await this.runtime.loadConfig() : null
+    const prunToolDefaults = runtimeConfig?.defaults ?? {}
     const queue: QueueItem[] = [{ dir: root, depth: 0, group: '', aggregator: null }]
     const visited = new Set<string>()
     const isWindows = this.platform.platform === 'win32'
@@ -164,7 +174,7 @@ export class WorkspaceScanner {
               : relativePath(item.aggregator.dir, canonicalDir),
           }
 
-      // 优先以 `${kind}:${relPath}` 查找项目设置；对前端同时兼容传 manager。
+      // 优先以 `${kind}:${relPath}` 查找项目设置；对前端同时兼容继承工作区默认 manager。
       const frontendSetting = settings[`frontend:${relPath}`]
       const javaSetting = settings[`java:${relPath}`]
       const drafts = await detectProjectsInDirectory(
@@ -175,7 +185,8 @@ export class WorkspaceScanner {
           setting: names.has('pom.xml') || names.has('build.gradle') || names.has('build.gradle.kts')
             ? javaSetting
             : frontendSetting,
-          manager: frontendSetting?.manager,
+          workspaceDefaults,
+          manager: frontendSetting?.manager ?? workspaceDefaults?.manager,
           platform: this.platform,
         },
         this.adapters,
@@ -198,7 +209,8 @@ export class WorkspaceScanner {
                 names,
                 aggregator: inherited,
                 setting: override,
-                manager: override.manager,
+                workspaceDefaults,
+                manager: override.manager ?? workspaceDefaults?.manager,
                 platform: this.platform,
               },
               this.adapters.filter((a) => a.id === draft.toolchainId),
@@ -206,13 +218,34 @@ export class WorkspaceScanner {
           : draft
 
         const launchCwd = effectiveDraft.tasks.find((task) => typeof task.cwd === 'string')?.cwd ?? canonicalDir
+        const effectiveToolVersions: Record<string, string> = {
+          ...prunToolDefaults,
+          ...(workspaceDefaults?.toolVersions ?? {}),
+          ...(override.toolVersions ?? {}),
+        }
+        const hasVersionOverrides = Object.keys(effectiveToolVersions).length > 0
+        const resolvedRuntime = this.runtime !== undefined && hasVersionOverrides
+          ? await this.runtime.resolveRuntimeEnv({
+              cwd: launchCwd,
+              workspaceToolVersions: workspaceDefaults?.toolVersions,
+              projectToolVersions: override.toolVersions,
+              autoInstall: false,
+              strict: false,
+            })
+          : null
+        const probeEnv = resolvedRuntime?.env
+        const pendingJavaInstall = resolvedRuntime?.pendingInstall.some((p) => p.tool === 'java') === true
 
         // 并发探测任务所需可执行命令与（Java 工程）对应目录的 JDK。
         const [javaStatus, taskStatuses] = await Promise.all([
-          effectiveDraft.kind === 'java' ? this.mise.probeCommand('java', launchCwd) : Promise.resolve(null),
+          effectiveDraft.kind === 'java'
+            ? pendingJavaInstall
+              ? Promise.resolve({ ok: true, status: 'ok' as const, executable: 'java', version: effectiveToolVersions.java ?? null, hint: null })
+              : this.mise.probeCommand('java', launchCwd, probeEnv)
+            : Promise.resolve(null),
           Promise.all(
             effectiveDraft.tasks.map((task) =>
-              this.mise.probeCommand(task.argv[0] ?? '', task.cwd ?? canonicalDir),
+              this.mise.probeCommand(task.argv[0] ?? '', task.cwd ?? canonicalDir, probeEnv),
             ),
           ),
         ])
@@ -281,9 +314,12 @@ export class WorkspaceScanner {
           manager: effectiveDraft.kind === 'frontend' ? (override.manager ?? null) : null,
           workingDirectory: override.workingDirectory ?? null,
           launchFrom: effectiveDraft.launchFrom ?? 'project',
+          launchFromOverride: override.launchFrom ?? null,
           launchCwd,
           envFile: override.envFile ?? null,
           env: override.env !== undefined ? { ...override.env } : {},
+          toolVersions: override.toolVersions !== undefined ? { ...override.toolVersions } : {},
+          effectiveToolVersions,
           serviceTaskCount: services.length,
           ready: primary !== null && primary.available,
           missingCommand: primary === null || primary.available

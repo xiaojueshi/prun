@@ -94,8 +94,12 @@ export function createPrunMcpServer(context: McpToolContext): McpServer {
         const envPart = envKeys.length > 0 || project.envFile !== null
           ? ` env=[${[project.envFile ? `file:${project.envFile}` : null, ...envKeys].filter(Boolean).join(',')}]`
           : ''
+        const runtimeEntries = Object.entries(project.effectiveToolVersions)
+        const runtimePart = runtimeEntries.length > 0
+          ? ` runtime=[${runtimeEntries.map(([k, v]) => `${k}@${v}`).join(',')}]`
+          : ''
         lines.push(
-          `- ${project.name} [${project.kind}/${project.role}] id=${project.id} 默认任务=${taskLabel} cwd模式=${project.launchFrom}${envPart} ${readiness}${runPart}`,
+          `- ${project.name} [${project.kind}/${project.role}] id=${project.id} 默认任务=${taskLabel} cwd模式=${project.launchFrom}${runtimePart}${envPart} ${readiness}${runPart}`,
         )
       }
       if (projects.length > listed.length) {
