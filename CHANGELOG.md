@@ -3,6 +3,16 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本 (SemVer)](https://semver.org/lang/zh-CN/) 规范。
 提交记录通过 `bun run changelog` / `bun run release <version>` 自动归类生成，并在发布时同步至 GitHub Release Notes。
 
+## [0.2.1] - 2026-12-10
+
+### 修复 (Fixed)
+
+- **update**: 默认优先直连 GitHub，移除失效镜像并完善 README 完整使用指南 ([4fc01b0](https://github.com/xiaojueshi/prun/commit/4fc01b0fd8c8a1ddbb66f9132691bf34b5a299a5))
+
+### 文档与工程 (Maintenance)
+
+- **cli**: 补充 --lan、--token 与 Daemon/Web UI 生命周期完整帮助及文档说明 ([b764837](https://github.com/xiaojueshi/prun/commit/b7648379929f767eae3eefa7d604d835285ad91a))
+
 ## [0.2.0] - 2026-12-10
 
 ### 新增 (Added)
@@ -27,4 +37,5 @@
 - SSE 实时事件流、NDJSON 结构化日志落盘与端口冲突归因诊断
 - 内置 CLI 自动更新（`prun update`），基于 Release 静态 `manifest.json` 绕开 GitHub API 限流，支持多镜像源自动回退与 SHA-256 强制校验
 - 配置 GitHub Actions CI 与 5 平台自动打包发布流水线（`darwin-arm64`、`darwin-x64`、`linux-x64`、`linux-arm64`、`windows-x64`）及跨平台一键安装脚本
+
 
