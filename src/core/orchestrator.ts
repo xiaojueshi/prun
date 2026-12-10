@@ -14,6 +14,8 @@ import type { OrchestrationRecord, OrchestrationView, RunSnapshot, WorkspaceScan
 
 /** 编排内服务错峰启动间隔（毫秒），防止同时争抢构建锁与端口。 */
 const STAGGER_DELAY_MS = 250
+/** 编排内 `waitReady` 条目的默认等待就绪超时（秒）。 */
+const DEFAULT_READY_TIMEOUT_SEC = 60
 
 /**
  * 服务编排管理器。
@@ -49,6 +51,7 @@ export class Orchestrator {
       id: entry.id,
       name: entry.name,
       autoStart: entry.autoStart,
+      readyTimeoutSec: entry.readyTimeoutSec ?? DEFAULT_READY_TIMEOUT_SEC,
       createdAt: entry.createdAt,
       items: entry.items.map((item) => {
         const project = scan.projects.find((candidate) => candidate.id === item.projectId)
@@ -57,6 +60,7 @@ export class Orchestrator {
         return {
           projectId: item.projectId,
           taskId: item.taskId,
+          waitReady: item.waitReady === true,
           name: project?.name ?? item.projectId,
           taskLabel: task?.label ?? null,
           missing: project === undefined,
@@ -80,8 +84,9 @@ export class Orchestrator {
     input: {
       id?: string
       name: string
-      items: readonly { projectId: string; taskId?: string | null }[]
+      items: readonly { projectId: string; taskId?: string | null; waitReady?: boolean }[]
       autoStart?: boolean
+      readyTimeoutSec?: number
     },
   ): Promise<{ record: OrchestrationRecord; list: OrchestrationRecord[] }> {
     const normalized = resolve(root)
@@ -119,6 +124,7 @@ export class Orchestrator {
     orchestration: OrchestrationRecord
     started: RunSnapshot[]
     failed: Array<{ projectId: string; message: string }>
+    skipped: Array<{ projectId: string; reason: string }>
   }> {
     const normalized = resolve(root)
     const orchestration = await this.findOrchestration(normalized, idOrName)
@@ -188,28 +194,64 @@ export class Orchestrator {
   private async startRecord(
     root: string,
     orchestration: OrchestrationRecord,
-  ): Promise<{ started: RunSnapshot[]; failed: Array<{ projectId: string; message: string }> }> {
+  ): Promise<{
+    started: RunSnapshot[]
+    failed: Array<{ projectId: string; message: string }>
+    skipped: Array<{ projectId: string; reason: string }>
+  }> {
     const started: RunSnapshot[] = []
     const failed: Array<{ projectId: string; message: string }> = []
+    const skipped: Array<{ projectId: string; reason: string }> = []
+    const timeoutSec = orchestration.readyTimeoutSec ?? DEFAULT_READY_TIMEOUT_SEC
+
     for (let i = 0; i < orchestration.items.length; i += 1) {
       const item = orchestration.items[i]!
+      const waitReady = item.waitReady === true
       try {
         const run = await this.runner.startProject({
           root,
           projectId: item.projectId,
           taskId: item.taskId ?? undefined,
+          waitReady,
+          waitTimeoutSec: waitReady ? timeoutSec : undefined,
         })
+
+        if (waitReady && run.status !== 'running') {
+          const reason = run.status === 'starting'
+            ? `等待就绪超时（${timeoutSec}s 内未探测到监听端口/就绪状态）`
+            : `服务在就绪前退出（status=${run.status}${run.errorSummary ? `：${run.errorSummary}` : ''}）`
+          failed.push({ projectId: item.projectId, message: reason })
+          if (run.status === 'starting') {
+            started.push(run)
+          }
+          // 前置依赖未就绪或失败时，立即中止后续服务启动并标记为 skipped。
+          for (const rest of orchestration.items.slice(i + 1)) {
+            skipped.push({
+              projectId: rest.projectId,
+              reason: `前置服务 ${item.projectId} 未就绪，已中止后续启动`,
+            })
+          }
+          break
+        }
+
         started.push(run)
       } catch (error) {
-        failed.push({
-          projectId: item.projectId,
-          message: error instanceof Error ? error.message : String(error),
-        })
+        const msg = error instanceof Error ? error.message : String(error)
+        failed.push({ projectId: item.projectId, message: msg })
+        if (waitReady) {
+          for (const rest of orchestration.items.slice(i + 1)) {
+            skipped.push({
+              projectId: rest.projectId,
+              reason: `前置服务 ${item.projectId} 启动失败，已中止后续启动`,
+            })
+          }
+          break
+        }
       }
-      if (i + 1 < orchestration.items.length) {
+      if (!waitReady && i + 1 < orchestration.items.length) {
         await Bun.sleep(STAGGER_DELAY_MS)
       }
     }
-    return { started, failed }
+    return { started, failed, skipped }
   }
 }

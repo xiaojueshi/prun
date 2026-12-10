@@ -17,6 +17,7 @@ import { resolve } from 'node:path'
 import { z } from 'zod'
 import { findProjectByQuery, type PrunCore } from '../core/index.ts'
 import type { RunSnapshot } from '../core/types.ts'
+import { PRUN_VERSION } from '../shared/version.ts'
 
 /** MCP 工具注册上下文。 */
 export interface McpToolContext {
@@ -35,7 +36,7 @@ export function createPrunMcpServer(context: McpToolContext): McpServer {
   const { core, defaultRoot } = context
   const server = new McpServer({
     name: 'prun',
-    version: '0.1.0',
+    version: PRUN_VERSION,
   })
 
   /** 解析工作区路径：显式 `root` > `defaultRoot` > 唯一已登记工作区；多工作区无上下文时提示列出。 */
@@ -89,8 +90,12 @@ export function createPrunMcpServer(context: McpToolContext): McpServer {
         const runPart = project.lastRun !== null && (project.lastRun.status === 'running' || project.lastRun.status === 'starting')
           ? ` | 运行中 status=${project.lastRun.status} runId=${project.lastRun.id}${project.lastRun.url ? ` url=${project.lastRun.url}` : ''}`
           : ''
+        const envKeys = Object.keys(project.env)
+        const envPart = envKeys.length > 0 || project.envFile !== null
+          ? ` env=[${[project.envFile ? `file:${project.envFile}` : null, ...envKeys].filter(Boolean).join(',')}]`
+          : ''
         lines.push(
-          `- ${project.name} [${project.kind}/${project.role}] id=${project.id} 默认任务=${taskLabel} cwd模式=${project.launchFrom} ${readiness}${runPart}`,
+          `- ${project.name} [${project.kind}/${project.role}] id=${project.id} 默认任务=${taskLabel} cwd模式=${project.launchFrom}${envPart} ${readiness}${runPart}`,
         )
       }
       if (projects.length > listed.length) {
@@ -321,14 +326,16 @@ export function createPrunMcpServer(context: McpToolContext): McpServer {
             z.object({
               projectId: z.string().describe('项目 ID 或项目名'),
               taskId: z.string().nullable().optional().describe('可选任务 ID'),
+              waitReady: z.boolean().optional().describe('是否等待该服务就绪后再启动后续服务'),
             }),
           )
           .optional()
           .describe('编排包含的服务列表（save 时必填）'),
         autoStart: z.boolean().optional().describe('是否在打开 Web UI 时单周期自动启动'),
+        readyTimeoutSec: z.number().int().min(5).max(300).optional().describe('waitReady 等待超时秒数（默认 60）'),
       },
     },
-    async ({ action, root, id, name, items, autoStart }) => {
+    async ({ action, root, id, name, items, autoStart, readyTimeoutSec }) => {
       const targetRoot = await resolveWorkspaceRoot(root)
       await core.store.registerWorkspace(targetRoot)
 
@@ -337,8 +344,10 @@ export function createPrunMcpServer(context: McpToolContext): McpServer {
         const list = await core.orchestrator.describe(targetRoot, scan)
         if (list.length === 0) return textResult(`工作区 ${targetRoot} 还没有保存任何编排。`)
         const lines = list.map((o) => {
-          const members = o.items.map((i) => `${i.name}${i.running ? '(运行中)' : ''}${i.missing ? '(已缺失)' : ''}`).join('、')
-          return `- ${o.name} [id=${o.id}, autoStart=${o.autoStart}]: ${members}`
+          const members = o.items
+            .map((i) => `${i.name}${i.waitReady ? '[等就绪]' : ''}${i.running ? '(运行中)' : ''}${i.missing ? '(已缺失)' : ''}`)
+            .join('、')
+          return `- ${o.name} [id=${o.id}, autoStart=${o.autoStart}, readyTimeout=${o.readyTimeoutSec}s]: ${members}`
         })
         return textResult(lines.join('\n'))
       }
@@ -350,6 +359,9 @@ export function createPrunMcpServer(context: McpToolContext): McpServer {
         const parts = [`编排「${res.orchestration.name}」：已启动 ${res.started.length} 个服务`]
         if (res.failed.length > 0) {
           parts.push(`失败 ${res.failed.length} 个：${res.failed.map((f) => `${f.projectId}(${f.message})`).join('；')}`)
+        }
+        if (res.skipped.length > 0) {
+          parts.push(`中止跳过 ${res.skipped.length} 个：${res.skipped.map((s) => s.projectId).join('、')}`)
         }
         return textResult(parts.join('，'))
       }
@@ -374,6 +386,7 @@ export function createPrunMcpServer(context: McpToolContext): McpServer {
           return {
             projectId: found?.id ?? item.projectId,
             taskId: item.taskId ?? null,
+            waitReady: item.waitReady === true,
           }
         })
         const { record } = await core.orchestrator.save(targetRoot, {
@@ -381,6 +394,7 @@ export function createPrunMcpServer(context: McpToolContext): McpServer {
           name,
           items: resolvedItems,
           autoStart,
+          readyTimeoutSec,
         })
         return textResult(`已保存编排「${record.name}」(id=${record.id})，包含 ${record.items.length} 个服务。`)
       }

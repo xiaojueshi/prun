@@ -14,6 +14,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
+import { resolveDisplayServiceUrl } from '../lib/api'
 import type { FullStateSnapshot, OrchestrationView, ProjectDescriptor } from '../types'
 import { StatusBadge, formatElapsed, roleBadgeText } from './StatusBadge'
 
@@ -30,8 +31,9 @@ interface WorkspaceViewProps {
   onSaveOrchestration: (input: {
     id?: string
     name: string
-    items: Array<{ projectId: string; taskId?: string | null }>
+    items: Array<{ projectId: string; taskId?: string | null; waitReady?: boolean }>
     autoStart?: boolean
+    readyTimeoutSec?: number
   }) => Promise<void>
   onDeleteOrchestration: (id: string) => void
   onStartOrchestration: (id: string) => void
@@ -60,6 +62,8 @@ export function WorkspaceView({
 }: WorkspaceViewProps) {
   const [filterQuery, setFilterQuery] = useState('')
   const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [waitReadyMap, setWaitReadyMap] = useState<Record<string, boolean>>({})
+  const [readyTimeoutSec, setReadyTimeoutSec] = useState(60)
   const [creatingOrch, setCreatingOrch] = useState(false)
   const [newOrchName, setNewOrchName] = useState('')
   const [editingOrch, setEditingOrch] = useState<{ id: string; name: string; autoStart: boolean } | null>(null)
@@ -72,6 +76,8 @@ export function WorkspaceView({
 
   useEffect(() => {
     setSelectedIds([])
+    setWaitReadyMap({})
+    setReadyTimeoutSec(60)
     setEditingOrch(null)
     setCreatingOrch(false)
   }, [workspace.root])
@@ -127,8 +133,28 @@ export function WorkspaceView({
 
   const startEditOrch = (orch: OrchestrationView) => {
     setEditingOrch({ id: orch.id, name: orch.name, autoStart: orch.autoStart })
-    setSelectedIds(orch.items.filter((i) => !i.missing).map((i) => i.projectId))
+    const valid = orch.items.filter((i) => !i.missing)
+    setSelectedIds(valid.map((i) => i.projectId))
+    const nextWait: Record<string, boolean> = {}
+    for (const item of valid) {
+      if (item.waitReady) nextWait[item.projectId] = true
+    }
+    setWaitReadyMap(nextWait)
+    setReadyTimeoutSec(orch.readyTimeoutSec || 60)
     setCreatingOrch(false)
+  }
+
+  const allWaitReady = selectedIds.length > 0 && selectedIds.every((id) => waitReadyMap[id] === true)
+  const toggleAllWaitReady = (checked: boolean) => {
+    const next: Record<string, boolean> = {}
+    if (checked) {
+      for (const id of selectedIds) next[id] = true
+    }
+    setWaitReadyMap(next)
+  }
+
+  const toggleItemWaitReady = (projectId: string) => {
+    setWaitReadyMap((prev) => ({ ...prev, [projectId]: !prev[projectId] }))
   }
 
   const handleSaveNewOrch = async () => {
@@ -136,12 +162,19 @@ export function WorkspaceView({
     if (!trimmed || selectedIds.length === 0) return
     await onSaveOrchestration({
       name: trimmed,
-      items: selectedIds.map((projectId) => ({ projectId, taskId: null })),
+      items: selectedIds.map((projectId) => ({
+        projectId,
+        taskId: null,
+        waitReady: waitReadyMap[projectId] === true,
+      })),
       autoStart: false,
+      readyTimeoutSec,
     })
     setNewOrchName('')
     setCreatingOrch(false)
     setSelectedIds([])
+    setWaitReadyMap({})
+    setReadyTimeoutSec(60)
   }
 
   const handleSaveEditOrch = async () => {
@@ -149,11 +182,18 @@ export function WorkspaceView({
     await onSaveOrchestration({
       id: editingOrch.id,
       name: editingOrch.name.trim(),
-      items: selectedIds.map((projectId) => ({ projectId, taskId: null })),
+      items: selectedIds.map((projectId) => ({
+        projectId,
+        taskId: null,
+        waitReady: waitReadyMap[projectId] === true,
+      })),
       autoStart: editingOrch.autoStart,
+      readyTimeoutSec,
     })
     setEditingOrch(null)
     setSelectedIds([])
+    setWaitReadyMap({})
+    setReadyTimeoutSec(60)
   }
 
   return (
@@ -186,6 +226,14 @@ export function WorkspaceView({
                       <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
                         {orch.items.length} 个服务
                       </span>
+                      {orch.items.some((i) => i.waitReady) ? (
+                        <span
+                          title={`开启按序等待就绪（超时 ${orch.readyTimeoutSec}s）`}
+                          className="rounded-full bg-indigo-500/12 px-2 py-0.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-400"
+                        >
+                          串行等就绪 · {orch.readyTimeoutSec}s
+                        </span>
+                      ) : null}
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-zinc-500">
                       {orch.items.map((item) => (
@@ -200,6 +248,7 @@ export function WorkspaceView({
                           }`}
                         >
                           {item.name}
+                          {item.waitReady ? ' ⏳' : ''}
                         </span>
                       ))}
                     </div>
@@ -213,8 +262,13 @@ export function WorkspaceView({
                         void onSaveOrchestration({
                           id: orch.id,
                           name: orch.name,
-                          items: orch.items.map((i) => ({ projectId: i.projectId, taskId: i.taskId })),
+                          items: orch.items.map((i) => ({
+                            projectId: i.projectId,
+                            taskId: i.taskId,
+                            waitReady: i.waitReady,
+                          })),
                           autoStart: e.target.checked,
+                          readyTimeoutSec: orch.readyTimeoutSec,
                         })
                       }
                       className="h-3.5 w-3.5 rounded accent-indigo-600"
@@ -381,7 +435,57 @@ export function WorkspaceView({
 
       {/* 底部多选编排浮条 */}
       {selectedIds.length > 0 || editingOrch !== null ? (
-        <div className="sticky bottom-3 z-20 flex flex-wrap items-center gap-2 rounded-xl border border-indigo-500/30 bg-white/95 px-4 py-2.5 shadow-xl backdrop-blur dark:bg-zinc-900/95">
+        <div className="sticky bottom-3 z-20 space-y-2 rounded-xl border border-indigo-500/30 bg-white/95 px-4 py-2.5 shadow-xl backdrop-blur dark:bg-zinc-900/95">
+          {(editingOrch !== null || creatingOrch) && selectedIds.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2 border-b border-zinc-100 pb-2 text-[11px] dark:border-zinc-800">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-zinc-700 dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={allWaitReady}
+                  onChange={(e) => toggleAllWaitReady(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-indigo-600"
+                />
+                <span>顺序等待就绪</span>
+              </label>
+              <label className="inline-flex items-center gap-1 text-zinc-500">
+                <span>超时</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={300}
+                  value={readyTimeoutSec}
+                  onChange={(e) => setReadyTimeoutSec(Math.max(5, Math.min(300, Number(e.target.value) || 60)))}
+                  className="w-14 rounded border border-zinc-200 bg-zinc-50 px-1.5 py-0.5 font-mono-code text-[11px] dark:border-zinc-700 dark:bg-zinc-950"
+                />
+                <span>秒</span>
+              </label>
+              <span className="text-zinc-400">点击项可单独切换等待就绪：</span>
+              <div className="flex flex-wrap items-center gap-1">
+                {selectedIds.map((pid, idx) => {
+                  const proj = workspace.projects.find((p) => p.id === pid)
+                  const waiting = waitReadyMap[pid] === true
+                  return (
+                    <button
+                      key={pid}
+                      type="button"
+                      onClick={() => toggleItemWaitReady(pid)}
+                      title={waiting ? '已开启等待就绪后再启动下一项，点击关闭' : '点击开启等待该服务就绪'}
+                      className={`rounded-md border px-1.5 py-0.5 text-[11px] transition ${
+                        waiting
+                          ? 'border-indigo-500/40 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
+                          : 'border-zinc-200 bg-zinc-50 text-zinc-600 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-400'
+                      }`}
+                    >
+                      {idx + 1}. {proj?.name ?? pid}
+                      {waiting ? ' ⏳' : ''}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          <div className="flex flex-wrap items-center gap-2">
           {editingOrch !== null ? (
             <>
               <span className="text-xs font-medium text-amber-600 dark:text-amber-400">编辑编排</span>
@@ -403,6 +507,7 @@ export function WorkspaceView({
                 onClick={() => {
                   setEditingOrch(null)
                   setSelectedIds([])
+                  setWaitReadyMap({})
                 }}
                 className="rounded-md border border-zinc-200 px-2.5 py-1 text-xs text-zinc-600 dark:border-zinc-700 dark:text-zinc-300"
               >
@@ -448,7 +553,10 @@ export function WorkspaceView({
                   保存为编排…
                 </button>
                 <button
-                  onClick={() => setSelectedIds([])}
+                  onClick={() => {
+                    setSelectedIds([])
+                    setWaitReadyMap({})
+                  }}
                   className="rounded-md border border-zinc-200 px-2.5 py-1 text-xs text-zinc-600 dark:border-zinc-700 dark:text-zinc-300"
                 >
                   清空
@@ -456,6 +564,7 @@ export function WorkspaceView({
               </div>
             </>
           )}
+          </div>
         </div>
       ) : null}
     </div>
@@ -534,6 +643,14 @@ function ServiceCard({
                   <GitFork className="h-2.5 w-2.5" /> 聚合根
                 </span>
               ) : null}
+              {Object.keys(project.env ?? {}).length > 0 || project.envFile ? (
+                <span
+                  title={`已配置环境变量${project.envFile ? `（${project.envFile}）` : ''}：${Object.keys(project.env ?? {}).join(', ') || '仅 envFile'}`}
+                  className="rounded bg-amber-500/12 px-1.5 py-0.5 font-mono-code text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                >
+                  ENV
+                </span>
+              ) : null}
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-zinc-500">
               <span className="break-all font-mono-code">{project.relPath}</span>
@@ -570,17 +687,21 @@ function ServiceCard({
                 :{run.ports.join(', :')}
               </span>
             ) : null}
-            {run.url ? (
-              <a
-                href={run.url}
-                target="_blank"
-                rel="noreferrer"
-                className="ml-auto inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400"
-              >
-                {run.url.replace(/^https?:\/\//, '')}
-                <ExternalLink className="h-3 w-3" />
-              </a>
-            ) : null}
+            {run.url ? (() => {
+              const display = resolveDisplayServiceUrl(run.url)
+              return (
+                <a
+                  href={display.href}
+                  target="_blank"
+                  rel="noreferrer"
+                  title={display.rewritten ? `已自动适配局域网地址（原：${run.url}）` : run.url}
+                  className="ml-auto inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                >
+                  {display.label}
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              )
+            })() : null}
           </div>
         ) : null}
 
