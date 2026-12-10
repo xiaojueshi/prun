@@ -53,10 +53,11 @@ prun stop <project> --json
 5. **`project_runner_stop`**：停止单个服务（`run` / `project`）、整个工作区（`all: true`）或全局（`global: true`），底层自动终止整棵进程树并清扫逃逸子进程。
 6. **`project_runner_orchestration`**：通过 `action`（`list` / `start` / `stop` / `save` / `delete`）管理一键错峰或按就绪顺序串联（`waitReady`）的多服务编排组合。
 
-## 3. 工作目录、环境变量与局域网提示
+## 3. 工作目录、运行环境、环境变量与局域网提示
 
-- **工作目录默认策略**：普通项目与 Maven 多模块子模块默认一律以项目/模块自身目录为 `cwd` 启动。若某 Spring Boot 微服务依赖聚合根的 `bootstrap.yaml`（如 Nacos 共享配置），可在 Web UI（`prun ui`）项目设置中一键切换「从聚合根启动」。
-- **项目级环境变量**：项目设置支持配置 `envFile` 与自定义 `env` 键值（优先级 `系统 < envFile < 键值`），`project_runner_list` 仅返回环境变量键名以防泄露敏感值。
+- **工作目录默认策略（智能默认）**：普通项目与常规 Maven 多模块子模块默认以自身目录为 `cwd` 启动；若检测到聚合根含 `bootstrap.yaml`/`bootstrap.yml` 且子模块自身不含，则自动推断为「从聚合根启动」（`-pl <模块> -Dspring-boot.run.workingDirectory=<聚合根>`），也可在 Web UI（`prun ui`）工作区设置或项目设置中显式覆盖。
+- **工作区默认继承与多来源运行环境**：支持在工作区级与单项目级配置默认启动策略、包管理器、`envFile`/`env` 与运行版本覆盖（如某旧微服务固定 Java 8，其余服务用 Java 21）；与 `mise` 解耦，支持自定义本地目录、本机自动扫描与可选 `mise`，`project_runner_list` 会展示已生效的 `runtime=[...]` 覆盖与环境变量键名（绝不暴露敏感值）。
+- **环境变量合并顺序**：`运行时环境 < 工作区 envFile < 工作区 env < 单项目 envFile < 单项目 env`。
 - **局域网访问与口令保护**：
   - `prun daemon start --lan`（或 `prun daemon restart --lan`）开启局域网访问并自动生成持久化口令（`~/.prun/lan-token`），也可用 `--token <口令>` 或 `PRUN_TOKEN` 自定义（仅受控内网可用 `--lan-no-auth` 关闭）；
   - 本机 CLI 与 `prun mcp` 自动复用 `~/.prun/lan-token` 零配置直连，运行 `prun daemon status` 可查看局域网直达链接与口令；

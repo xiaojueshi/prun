@@ -2,7 +2,7 @@
 
 独立的、多 Agent 通用的本地多项目运行器，打包为**零外部依赖的单一可执行二进制文件**。
 
-统一管理本地 Java（Maven / Gradle，含多模块微服务）与前端（Bun / pnpm / npm / Yarn）项目的自动发现、服务生命周期、项目级环境变量、多服务编排、`mise` 多版本工具链、结构化实时日志，以及三通道 AI Agent 接入（Streamable HTTP MCP、stdio MCP 桥接、CLI `--json`）。
+统一管理本地 Java（Maven / Gradle，含多模块微服务）与前端（Bun / pnpm / npm / Yarn）项目的自动发现、工作区默认继承、多来源运行环境版本切换（Java 8/17/21、Node、Bun 等，不强依赖 `mise`）、服务生命周期、项目级环境变量、多服务编排、结构化实时日志，以及三通道 AI Agent 接入（Streamable HTTP MCP、stdio MCP 桥接、CLI `--json`）。
 
 ---
 
@@ -30,9 +30,12 @@
   - POSIX 独立进程组（`pgid === pid`）+ `__PRUN_RUN_ID` 追踪标记，`SIGTERM(-pgid)` → 宽限期 → `SIGKILL(-pgid)` → 逃逸子进程清扫；
   - Windows `taskkill /PID <pid> /T /F` 进程树终止 + CIM 启动时间校验 + `netstat -ano` 端口归因；
   - `active-runs.json` 原子账本 + 启动时间指纹校验（防 PID 复用误杀），Daemon 异常崩溃后重启自动清扫残留进程。
-- **工作目录规范（[ADR-0002](docs/adr/0002-project-dir-as-default-cwd.md)）**：普通项目与 Maven 多模块子模块默认一律以自身目录为 `cwd` 启动（自动向上复用聚合根 `mvnw`）；支持自定义 `workingDirectory` 与 Maven 一键切换「从聚合根启动」。
+- **工作目录规范与智能默认（[ADR-0002](docs/adr/0002-project-dir-as-default-cwd.md)、[ADR-0006](docs/adr/0006-workspace-defaults-and-runtime-version-overrides.md)）**：普通项目与常规 Maven 多模块子模块默认以自身目录为 `cwd` 启动（自动向上复用聚合根 `mvnw`）；若检测到聚合根含 `bootstrap.yaml`/`bootstrap.yml` 且子模块自身不含，则自动推断为「从聚合根启动」（`-pl <模块> -Dspring-boot.run.workingDirectory=<聚合根>`），同时支持在工作区级与单项目级显式覆盖。
+- **工作区批量默认配置与运行环境解耦管理（[ADR-0006](docs/adr/0006-workspace-defaults-and-runtime-version-overrides.md)）**：
+  - 工作区支持统一设置默认 `launchFrom`、前端包管理器、`envFile`/`env` 与默认运行版本（如统一 Java 21），自动继承至全部项目且支持单项目局部覆盖（如单独把某旧服务切到 Java 8）与一键清空单项目覆盖；
+  - **与 `mise` 解耦**：内置跨平台本机扫描（macOS `JavaVirtualMachines`、Linux `/usr/lib/jvm`、Windows `Program Files`、SDKMAN、jenv、asdf、nvm、fnm、Volta）与「自定义本地路径登记」，无 `mise` 电脑照常切换 JDK/Node/Maven/Gradle/Bun/pnpm 版本；有 `mise` 时自动兼容并避免 `PATH`/`JAVA_HOME` 冲突，绝不向项目 Git 仓库写 `mise.toml`。
 - **项目级环境变量与顺序依赖编排**：
-  - 支持单个项目配置 `envFile` 与自定义 `env` 键值（优先级 `系统环境 < envFile < 显式键值`），敏感键默认掩码、配置文件 `0o600` 落盘；
+  - 支持工作区级与单项目级配置 `envFile` 与自定义 `env` 键值（优先级 `运行时环境 < 工作区 envFile < 工作区 env < 单项目 envFile < 单项目 env`），敏感键默认掩码、配置文件 `0o600` 落盘；
   - 编排支持错峰并行或逐项开启 `waitReady` 按就绪顺序串联启动，前置服务失败或超时自动中止后续启动。
 - **局域网安全访问（[ADR-0005](docs/adr/0005-lan-access-and-token-auth.md)）**：显式 `--lan` 开启，动态私网白名单 + 自动生成持久化访问口令（`~/.prun/lan-token`），本机 CLI/MCP 零配置直连，局域网 Web UI 自动适配服务 IP 链接。
 - **三通道多 Agent 接入**：原生 Streamable HTTP MCP（`/mcp`）、极轻 stdio 桥接（`prun mcp`）与全量 CLI `--json`。
@@ -119,17 +122,23 @@ prun stop --all                    # 停止当前工作区全部服务
 
 ## Web UI 使用指南
 
-### 工作区与项目卡片
-- **工作区管理**：左侧边栏点击 `+` 可通过目录选择器逐层添加任意本地代码根目录，支持置顶与扫描深度配置；
+### 工作区设置与项目卡片
+- **工作区管理与批量设置**：左侧边栏点击 `+` 可通过目录选择器逐层添加任意本地代码根目录；在工作区顶部点击 **「工作区设置」** 可统一配置工作区名称、扫描深度（1–8）、置顶状态，以及向下继承到所有项目的默认设置：
+  - Maven 多模块默认启动位置（智能自动 / 始终聚合根 / 始终模块目录）；
+  - 默认前端包管理器（自动 / Bun / pnpm / npm / Yarn）；
+  - 默认运行环境版本（`java` / `maven` / `gradle` / `node` / `bun` / `pnpm`，支持填版本号或本地安装目录绝对路径）；
+  - 工作区默认 `envFile` 与 `env` 键值（与单项目合并时：工作区做基底、单项目按 key 覆盖）；
+  - 一键「清空全部单项目覆盖」，快速将所有项目恢复为继承工作区默认。
 - **快捷面板**：按 `Cmd+K`（Windows/Linux 为 `Ctrl+K`）可随时全局搜索项目、切换工作区、快速启停服务或跳转日志；
 - **专业日志抽屉**：基于 SSE 实时推送与虚拟滚动，支持 ANSI 彩色/纯文本切换、正则搜索定位、`stdout`/`stderr` 流过滤、历史运行回放、纯文本下载与端口占用进程诊断卡。
 
-### 项目启动设置与环境变量
+### 项目启动设置、单项目版本覆盖与环境变量
 点击任意项目卡片右上角设置图标，可配置：
-- **Maven 多模块启动位置**：检测到聚合根含 `mvnw`/`bootstrap.yaml` 时，可一键切换「从聚合根启动」（自动拼接 `-pl <模块> -Dspring-boot.run.workingDirectory=<聚合根>`）；
+- **Maven 多模块启动位置（3 态）**：默认「跟随工作区默认（智能自动）」；当聚合根含 `bootstrap.yaml`/`bootstrap.yml` 且子模块自身不含时自动推断为「从聚合根启动」（自动拼接 `-pl <模块> -Dspring-boot.run.workingDirectory=<聚合根>`），也可显式固定为「始终从模块目录」或「始终从聚合根」；
+- **单项目运行环境版本覆盖**：可针对单个服务指定独立版本（例如某旧微服务固定 `java = 8` 或直接指定 `/Library/Java/JavaVirtualMachines/zulu-8.jdk/Contents/Home`，其余服务继承工作区 Java 21）；若本机已装 `mise` 且目标版本尚未下载，支持点击「预下载」或在启动时自动拉取；
 - **默认任务 / 包管理器覆盖 / 自定义工作目录 / 自定义启动命令**；
 - **自定义环境变量（`env` & `envFile`）**：
-  - 覆盖优先级：`系统与 mise 运行时环境` < `显式指定的 envFile（如 .env.dev）` < `面板中显式配置的键值对`；
+  - 覆盖优先级：`运行时环境` < `工作区 envFile` < `工作区 env` < `单项目 envFile` < `单项目 env`；
   - 默认**不会**擅自代加载项目根目录 `.env`，避免与 Vite / Spring Boot 框架自带加载逻辑冲突；
   - 支持逐行编辑键值与点击「粘贴 `.env`」批量导入；含 `SECRET` / `TOKEN` / `PASSWORD` / `KEY` / `AUTH` 等关键字的值默认掩码展示，点击眼睛图标可临时查看明文。
 
@@ -141,8 +150,10 @@ prun stop --all                    # 停止当前工作区全部服务
    - 启动时若某项 `waitReady` 服务崩溃或超时未就绪，会自动**立即中止后续依赖项启动**并提示被跳过服务；
 3. 勾选「打开自动启动」后，每个 Daemon 周期内首次打开该工作区时将自动拉起该编排。
 
-### `mise` 多版本工具链
-左侧边栏进入「mise 工具链」，可查看当前全局与项目/子目录生效的 JDK、Node、Bun 等语言版本，并一键切换全局或项目级版本。
+### 运行环境管理（不强依赖 `mise`）
+左侧边栏进入 **「运行环境管理」**，分为两个页签：
+- **运行环境与自定义路径**：统一列出通过自定义路径、本机自动扫描（JDK / NVM / fnm / SDKMAN / Volta / 系统 PATH 等）以及可选 `mise` 发现的全部运行时版本，支持浏览选择本地目录直接登记自定义环境（自动探测 `bin/` 与版本号）以及一键设为 `prun` 全局默认（持久化在 `~/.prun/runtimes.json`，绝不污染项目仓库）。
+- **`mise` 远程下载与配置（可选）**：当宿主机已安装 `mise` 时，可直接在线下载指定版本（如 `java@17`、`node@22`）或管理全局 / 项目级 `mise.toml`；未安装 `mise` 时该页签会明确提示，且完全不影响自定义路径与本机扫描功能。
 
 ---
 
@@ -352,7 +363,8 @@ prun update --restart-daemon                # 升级后强制立即重启 Daemon
 ├── daemon.json            # 运行态元数据（PID、地址、lanUrls、版本）
 ├── lan-token              # 局域网模式自动生成的持久化口令（0o600）
 ├── active-runs.json       # 活跃托管进程账本（崩溃自愈指纹依据）
-├── workspaces.json        # 已登记工作区注册表
+├── workspaces.json        # 已登记工作区注册表与工作区级默认配置（0o600）
+├── runtimes.json          # 自定义运行环境路径与 prun 全局默认版本
 ├── update-state.json      # 更新检查缓存、可用镜像记忆与限流冷却状态
 ├── settings/              # 工作区项目级设置与环境变量（0o600）
 ├── orchestrations/        # 工作区服务编排配置
@@ -411,3 +423,4 @@ git push origin master && git push origin v0.2.1
 - [docs/adr/0003-ndjson-streaming-log-storage.md](docs/adr/0003-ndjson-streaming-log-storage.md) — 结构化 NDJSON 异步流式日志落盘
 - [docs/adr/0004-cli-self-update-and-mirror-distribution.md](docs/adr/0004-cli-self-update-and-mirror-distribution.md) — CLI 自更新与多镜像源抗限流分发
 - [docs/adr/0005-lan-access-and-token-auth.md](docs/adr/0005-lan-access-and-token-auth.md) — 局域网访问模式与强制持久化访问令牌
+- [docs/adr/0006-workspace-defaults-and-runtime-version-overrides.md](docs/adr/0006-workspace-defaults-and-runtime-version-overrides.md) — 工作区默认继承、Maven 智能聚合根推断与多来源运行环境管理

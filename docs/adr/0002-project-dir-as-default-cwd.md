@@ -15,3 +15,5 @@ status: accepted
 
 - 通用仓库开箱即用，且默认在模块目录下若无 `mvnw` 会向上复用聚合根的 `mvnw` 脚本以锁定仓库 Maven 版本（同时保持 `cwd` 在模块目录）。
 - 依赖聚合根 `bootstrap.yaml` 的仓库只需在项目设置中一键切换「从聚合根启动」即可恢复原版行为。
+
+> **演进记录**：在 [ADR-0006](0006-workspace-defaults-and-runtime-version-overrides.md) 中，Maven 多模块引入了 `auto` 智能默认策略：当聚合根存在 `bootstrap.yaml` / `bootstrap.yml` 且子模块自身根目录与 `src/main/resources/` 均无 `bootstrap.*` 时自动推断从聚合根启动；其余多模块场景仍严格遵循本 ADR 以模块目录为 `cwd`，且支持在工作区级与单项目级显式覆盖。
