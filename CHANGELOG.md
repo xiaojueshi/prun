@@ -3,6 +3,12 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本 (SemVer)](https://semver.org/lang/zh-CN/) 规范。
 提交记录通过 `bun run changelog` / `bun run release <version>` 自动归类生成，并在发布时同步至 GitHub Release Notes。
 
+## [0.3.1] - 2026-12-10
+
+### 优化与变更 (Changed)
+
+- **runtime**: 异步并发探测本机运行环境版本并保留本地扫描缓存 ([f7b2639](https://github.com/xiaojueshi/prun/commit/f7b2639e62e155e5a5feeb4a833afd3243bb8f21))
+
 ## [0.3.0] - 2026-12-10
 
 ### 新增 (Added)
@@ -50,6 +56,7 @@
 - SSE 实时事件流、NDJSON 结构化日志落盘与端口冲突归因诊断
 - 内置 CLI 自动更新（`prun update`），基于 Release 静态 `manifest.json` 绕开 GitHub API 限流，支持多镜像源自动回退与 SHA-256 强制校验
 - 配置 GitHub Actions CI 与 5 平台自动打包发布流水线（`darwin-arm64`、`darwin-x64`、`linux-x64`、`linux-arm64`、`windows-x64`）及跨平台一键安装脚本
+
 
 
 
