@@ -1,0 +1,215 @@
+/**
+ * 服务编排器（Orchestrator）。
+ *
+ * 负责编排组合的视图拼装、错峰启动、一键停止编排内全部服务、
+ * 以及单 Daemon 生命周期内每条编排最多触发一次的 `autoStart`。
+ *
+ * @module core/orchestrator
+ */
+
+import { resolve } from 'node:path'
+import { RunnerError, type ServiceRunner } from './runner.ts'
+import type { PrunStore } from './store.ts'
+import type { OrchestrationRecord, OrchestrationView, RunSnapshot, WorkspaceScanResult } from './types.ts'
+
+/** 编排内服务错峰启动间隔（毫秒），防止同时争抢构建锁与端口。 */
+const STAGGER_DELAY_MS = 250
+
+/**
+ * 服务编排管理器。
+ */
+export class Orchestrator {
+  private readonly store: PrunStore
+  private readonly runner: ServiceRunner
+  /** 记录本 Daemon 周期内已触发过自动启动的 `root::id`。 */
+  private readonly autoStarted = new Set<string>()
+
+  /**
+   * 创建服务编排器。
+   *
+   * @param store 持久化存储
+   * @param runner 服务运行器
+   */
+  constructor(store: PrunStore, runner: ServiceRunner) {
+    this.store = store
+    this.runner = runner
+  }
+
+  /**
+   * 拼装用于前端/MCP 展示的编排视图（附带实时运行态与失效项目检测）。
+   *
+   * @param root 工作区路径
+   * @param scan 工作区扫描结果
+   * @returns 编排展示数组
+   */
+  async describe(root: string, scan: WorkspaceScanResult): Promise<OrchestrationView[]> {
+    const normalized = resolve(root)
+    const list = await this.store.loadOrchestrations(normalized)
+    return list.map((entry) => ({
+      id: entry.id,
+      name: entry.name,
+      autoStart: entry.autoStart,
+      createdAt: entry.createdAt,
+      items: entry.items.map((item) => {
+        const project = scan.projects.find((candidate) => candidate.id === item.projectId)
+        const wanted = item.taskId ?? project?.primaryTask ?? null
+        const task = project?.tasks.find((candidate) => candidate.id === wanted) ?? null
+        return {
+          projectId: item.projectId,
+          taskId: item.taskId,
+          name: project?.name ?? item.projectId,
+          taskLabel: task?.label ?? null,
+          missing: project === undefined,
+          running: project === undefined
+            ? false
+            : this.runner.findActiveRun(normalized, item.projectId, 'service') !== null,
+        }
+      }),
+    }))
+  }
+
+  /**
+   * 新增或更新编排并触发事件通知。
+   *
+   * @param root 工作区路径
+   * @param input 编排输入
+   * @returns 保存后的记录与完整列表
+   */
+  async save(
+    root: string,
+    input: {
+      id?: string
+      name: string
+      items: readonly { projectId: string; taskId?: string | null }[]
+      autoStart?: boolean
+    },
+  ): Promise<{ record: OrchestrationRecord; list: OrchestrationRecord[] }> {
+    const normalized = resolve(root)
+    const result = await this.store.saveOrchestration(normalized, input)
+    this.runner.emit({ type: 'orchestrations:updated', root: normalized })
+    return result
+  }
+
+  /**
+   * 删除指定编排并触发事件通知。
+   *
+   * @param root 工作区路径
+   * @param id 编排 ID
+   * @returns 剩余编排列表
+   */
+  async delete(root: string, id: string): Promise<OrchestrationRecord[]> {
+    const normalized = resolve(root)
+    const remaining = await this.store.deleteOrchestration(normalized, id)
+    this.runner.emit({ type: 'orchestrations:updated', root: normalized })
+    return remaining
+  }
+
+  /**
+   * 按编排 ID 或名称错峰启动其中全部服务。
+   *
+   * @param root 工作区路径
+   * @param idOrName 编排 ID 或名称
+   * @returns `{ orchestration, started, failed }`
+   * @throws {@link RunnerError} 编排不存在时抛出 404
+   */
+  async start(
+    root: string,
+    idOrName: string,
+  ): Promise<{
+    orchestration: OrchestrationRecord
+    started: RunSnapshot[]
+    failed: Array<{ projectId: string; message: string }>
+  }> {
+    const normalized = resolve(root)
+    const orchestration = await this.findOrchestration(normalized, idOrName)
+    if (orchestration === null) {
+      throw new RunnerError(404, 'orchestration-not-found', `编排不存在：${idOrName}`)
+    }
+    const result = await this.startRecord(normalized, orchestration)
+    return { orchestration, ...result }
+  }
+
+  /**
+   * 停止指定编排内当前正在运行的全部服务。
+   *
+   * @param root 工作区路径
+   * @param idOrName 编排 ID 或名称
+   * @returns `{ orchestration, stopped }`
+   * @throws {@link RunnerError} 编排不存在时抛出 404
+   */
+  async stop(
+    root: string,
+    idOrName: string,
+  ): Promise<{ orchestration: OrchestrationRecord; stopped: RunSnapshot[] }> {
+    const normalized = resolve(root)
+    const orchestration = await this.findOrchestration(normalized, idOrName)
+    if (orchestration === null) {
+      throw new RunnerError(404, 'orchestration-not-found', `编排不存在：${idOrName}`)
+    }
+    const activeRuns: RunSnapshot[] = []
+    for (const item of orchestration.items) {
+      const active = this.runner.findActiveRun(normalized, item.projectId, 'service')
+      if (active !== null) activeRuns.push(active)
+    }
+    const stopped = await Promise.all(activeRuns.map((run) => this.runner.stopRun(run.id)))
+    return { orchestration, stopped }
+  }
+
+  /**
+   * Web UI 首次打开工作区时触发开启了 `autoStart` 的编排；每个 Daemon 周期内仅触发一次。
+   *
+   * @param root 工作区路径
+   */
+  async maybeAutoStart(root: string): Promise<void> {
+    const normalized = resolve(root)
+    const list = await this.store.loadOrchestrations(normalized)
+    for (const entry of list) {
+      if (!entry.autoStart) continue
+      const key = `${normalized}::${entry.id}`
+      if (this.autoStarted.has(key)) continue
+      this.autoStarted.add(key)
+
+      const anyRunning = entry.items.some(
+        (item) => this.runner.findActiveRun(normalized, item.projectId, 'service') !== null,
+      )
+      if (anyRunning) continue
+      void this.startRecord(normalized, entry)
+    }
+  }
+
+  private async findOrchestration(root: string, idOrName: string): Promise<OrchestrationRecord | null> {
+    const needle = idOrName.trim().toLowerCase()
+    const list = await this.store.loadOrchestrations(root)
+    return list.find((entry) => entry.id.toLowerCase() === needle)
+      ?? list.find((entry) => entry.name.toLowerCase() === needle)
+      ?? null
+  }
+
+  private async startRecord(
+    root: string,
+    orchestration: OrchestrationRecord,
+  ): Promise<{ started: RunSnapshot[]; failed: Array<{ projectId: string; message: string }> }> {
+    const started: RunSnapshot[] = []
+    const failed: Array<{ projectId: string; message: string }> = []
+    for (let i = 0; i < orchestration.items.length; i += 1) {
+      const item = orchestration.items[i]!
+      try {
+        const run = await this.runner.startProject({
+          root,
+          projectId: item.projectId,
+          taskId: item.taskId ?? undefined,
+        })
+        started.push(run)
+      } catch (error) {
+        failed.push({
+          projectId: item.projectId,
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+      if (i + 1 < orchestration.items.length) {
+        await Bun.sleep(STAGGER_DELAY_MS)
+      }
+    }
+    return { started, failed }
+  }
+}

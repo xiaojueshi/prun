@@ -1,0 +1,317 @@
+/**
+ * `prun` 核心领域类型定义。
+ *
+ * 严格遵循 `GLOSSARY.md` 中的领域语言：
+ * `Workspace` / `Project` / `Task` / `Run` / `Orchestration`。
+ *
+ * @module core/types
+ */
+
+import type { PortOwnerInfo } from '../supervisor/platform.ts'
+
+/** 项目工具链大类（内置 `java` / `frontend`，支持后续适配器任意扩展）。 */
+export type ProjectKind = 'java' | 'frontend' | (string & {})
+
+/** 项目角色分类（`monorepo` 替代原版前端 `workspace`，避免与顶层 `Workspace` 重名）。 */
+export type ProjectRole = 'service' | 'library' | 'aggregator' | 'monorepo' | 'broken'
+
+/** 任务执行模式：长驻服务或一次性命令。 */
+export type TaskMode = 'service' | 'oneshot'
+
+/** `Run` 精细化状态机。 */
+export type RunStatus =
+  | 'idle'
+  | 'starting'
+  | 'running'
+  | 'stopping'
+  | 'stopped'
+  | 'exited'
+  | 'failed'
+
+/** Maven 多模块启动目录模式：默认模块自身目录，或一键切换为聚合根。 */
+export type LaunchFrom = 'project' | 'aggregator'
+
+/** 支持手动覆盖的前端包管理器标识。 */
+export type PackageManagerId = 'bun' | 'pnpm' | 'npm' | 'yarn'
+
+/** 单条工作区持久化注册信息。 */
+export interface WorkspaceRecord {
+  /** 工作区绝对路径。 */
+  readonly root: string
+  /** 工作区展示名（默认目录基名）。 */
+  readonly name: string
+  /** 是否在左侧栏置顶。 */
+  readonly pinned: boolean
+  /** 首次登记时间戳（毫秒）。 */
+  readonly addedAt: number
+  /** 最近访问时间戳（毫秒）。 */
+  readonly lastAccessedAt: number
+  /** 可选的工作区级目录扫描深度（1–8）。 */
+  readonly scanDepth?: number
+}
+
+/** 单个项目的用户持久化设置。 */
+export interface ProjectSetting {
+  /** 用户指定的默认任务 ID。 */
+  readonly defaultTaskId?: string
+  /** 用户覆盖的自定义启动命令。 */
+  readonly customCommand?: string
+  /** 前端项目强制指定的包管理器。 */
+  readonly manager?: PackageManagerId
+  /** 自定义覆盖的启动工作目录（绝对路径或相对项目路径）。 */
+  readonly workingDirectory?: string
+  /** Maven 多模块启动位置：`project`（默认）或 `aggregator`。 */
+  readonly launchFrom?: LaunchFrom
+}
+
+/** 项目设置更新补丁（显式传 `null` 表示清除该项覆盖）。 */
+export interface ProjectSettingPatch {
+  readonly defaultTaskId?: string | null
+  readonly customCommand?: string | null
+  readonly manager?: PackageManagerId | null
+  readonly workingDirectory?: string | null
+  readonly launchFrom?: LaunchFrom | null
+}
+
+/** 单个可执行任务描述（附带实时工具链可用性）。 */
+export interface ProjectTask {
+  /** 任务稳定 ID（如 `run`、`script:dev`、`custom`）。 */
+  readonly id: string
+  /** 展示名。 */
+  readonly label: string
+  /** 原始命令向量。 */
+  readonly argv: readonly string[]
+  /** 实际执行工作目录。 */
+  readonly cwd: string
+  /** 相对工作区精简后的可读命令行。 */
+  readonly command: string
+  /** 任务模式：`service`（长驻）或 `oneshot`（构建/清理等）。 */
+  readonly mode: TaskMode
+  /** 是否为长驻服务（兼容字段，等价于 `mode === 'service'`）。 */
+  readonly service: boolean
+  /** 经真实探测后该任务是否可直接运行。 */
+  readonly available: boolean
+  /** 不可用时的原因与修复建议。 */
+  readonly hint: string | null
+}
+
+/** 扫描后的完整项目视图。 */
+export interface ProjectDescriptor {
+  /** 工作区内唯一标识，格式 `${kind}:${relPath}`。 */
+  readonly id: string
+  /** 大类（`java` / `frontend` / ...）。 */
+  readonly kind: ProjectKind
+  /** 工具链展示名（`Maven` / `Gradle` / `pnpm` 等）。 */
+  readonly toolchain: string
+  /** 工具链稳定 ID。 */
+  readonly toolchainId: string
+  /** 项目名称。 */
+  readonly name: string
+  /** 项目角色。 */
+  readonly role: ProjectRole
+  /** 项目绝对路径。 */
+  readonly path: string
+  /** 相对工作区路径（根目录为 `.`）。 */
+  readonly relPath: string
+  /** 所属聚合/工作空间分组路径（空字符串表示顶层）。 */
+  readonly group: string
+  /** 分组展示名。 */
+  readonly groupName: string | null
+  /** 全部可用任务列表。 */
+  readonly tasks: readonly ProjectTask[]
+  /** 生效的主任务 ID。 */
+  readonly primaryTask: string | null
+  /** 用户配置的默认任务 ID（未配置时同 `primaryTask`）。 */
+  readonly defaultTaskId: string | null
+  /** 自定义启动命令（未设置时为 `null`）。 */
+  readonly customCommand: string | null
+  /** 前端包管理器覆盖值。 */
+  readonly manager: PackageManagerId | null
+  /** 用户自定义的 `workingDirectory` 覆盖值。 */
+  readonly workingDirectory: string | null
+  /** 当前生效的 Maven 启动目录模式。 */
+  readonly launchFrom: LaunchFrom
+  /** 该项目默认启动工作目录。 */
+  readonly launchCwd: string
+  /** 长驻服务任务数量。 */
+  readonly serviceTaskCount: number
+  /** 主任务是否就绪可启动。 */
+  readonly ready: boolean
+  /** 缺失的可执行命令名（就绪时为 `null`）。 */
+  readonly missingCommand: string | null
+  /** 不可启动原因说明。 */
+  readonly reason: string | null
+  /** 工具链扩展元数据（框架、聚合根信息、是否可切聚合根启动等）。 */
+  readonly meta: Record<string, unknown>
+  /** 最近一次 `service` 运行快照（在线或历史）。 */
+  readonly lastRun: RunSnapshot | null
+  /** 当前正在运行的 `oneshot` 任务快照（如有）。 */
+  readonly activeOneshotRun?: RunSnapshot | null
+}
+
+/** 单个工作区扫描快照。 */
+export interface WorkspaceScanResult {
+  readonly root: string
+  readonly scannedAt: number
+  readonly depth: number
+  readonly projects: readonly ProjectDescriptor[]
+}
+
+/** 编排中的单个服务条目。 */
+export interface OrchestrationItem {
+  readonly projectId: string
+  readonly taskId: string | null
+}
+
+/** 落盘的编排记录。 */
+export interface OrchestrationRecord {
+  readonly id: string
+  readonly name: string
+  readonly items: readonly OrchestrationItem[]
+  readonly autoStart: boolean
+  readonly createdAt: number
+}
+
+/** 面向前端/API 展示的编排视图（含失效检测与运行态）。 */
+export interface OrchestrationView {
+  readonly id: string
+  readonly name: string
+  readonly autoStart: boolean
+  readonly createdAt: number
+  readonly items: readonly {
+    readonly projectId: string
+    readonly taskId: string | null
+    readonly name: string
+    readonly taskLabel: string | null
+    readonly missing: boolean
+    readonly running: boolean
+  }[]
+}
+
+/** 结构化单条日志块（用于内存缓冲、SSE 推送与 `.log.jsonl` 落盘）。 */
+export interface LogChunk {
+  /** 产生时间戳（毫秒）。 */
+  readonly t: number
+  /** 输出流：`o` = stdout，`e` = stderr。 */
+  readonly s: 'o' | 'e'
+  /** 原始输出文本（保留 ANSI 控制序列）。 */
+  readonly d: string
+}
+
+/** 失败诊断结果（含端口占用归因）。 */
+export interface FailureDiagnosis {
+  readonly kind: 'port' | 'error' | 'spawn' | 'reaped' | null
+  readonly summary: string | null
+  readonly port: number | null
+  readonly portOwner: PortOwnerInfo | null
+}
+
+/** 对外可序列化的 `Run` 视图。 */
+export interface RunSnapshot {
+  readonly id: string
+  readonly root: string
+  readonly rootName: string
+  readonly projectId: string
+  readonly projectName: string
+  readonly kind: ProjectKind
+  readonly group: string
+  readonly taskId: string
+  readonly taskLabel: string
+  readonly taskMode: TaskMode
+  readonly command: string
+  readonly cwd: string
+  readonly status: RunStatus
+  readonly pid: number | null
+  readonly pgid: number | null
+  readonly ports: readonly number[]
+  readonly url: string | null
+  readonly startedAt: number
+  readonly readyAt: number | null
+  readonly endedAt: number | null
+  readonly exitCode: number | null
+  readonly signal: string | null
+  readonly stopping: boolean
+  readonly error: string | null
+  readonly errorSummary: string | null
+  readonly errorKind: 'port' | 'error' | 'spawn' | 'reaped' | null
+  readonly portConflict: PortOwnerInfo | null
+  readonly leftover: boolean
+  readonly logFile: string | null
+  readonly persisted: boolean
+}
+
+/** 单条工具链命令可用性探测结果。 */
+export interface ExecutableProbeResult {
+  readonly ok: boolean
+  readonly status: 'ok' | 'missing' | 'inactive' | 'error' | 'invalid'
+  readonly executable: string | null
+  readonly version: string | null
+  readonly hint: string | null
+}
+
+/** `mise` 工具链单条工具详情。 */
+export interface MiseToolEntry {
+  readonly name: string
+  readonly command: string
+  readonly effective: string | null
+  readonly effectiveScope: 'global' | 'project' | null
+  readonly global: {
+    readonly active: string | null
+    readonly source: string | null
+    readonly versions: readonly string[]
+  }
+  readonly project: {
+    readonly active: string | null
+    readonly source: string | null
+    readonly versions: readonly string[]
+  }
+  readonly versions: readonly {
+    readonly version: string
+    readonly installed: boolean
+    readonly active: boolean
+    readonly requested: string | null
+    readonly source: string | null
+    readonly scope: 'global' | 'project' | null
+  }[]
+}
+
+/** `mise` 视图快照。 */
+export interface MiseOverview {
+  readonly available: boolean
+  readonly version: string | null
+  readonly dir: string
+  readonly tools: readonly MiseToolEntry[]
+  readonly error: string | null
+}
+
+/** 全局运行概览视图。 */
+export interface GlobalOverview {
+  readonly totals: {
+    readonly running: number
+    readonly starting: number
+    readonly java: number
+    readonly frontend: number
+    readonly other: number
+    readonly roots: number
+  }
+  readonly roots: readonly {
+    readonly root: string
+    readonly name: string
+    readonly running: number
+    readonly java: number
+    readonly frontend: number
+    readonly total: number
+  }[]
+  readonly running: readonly RunSnapshot[]
+  readonly finished: readonly RunSnapshot[]
+}
+
+/** SSE 实时推送事件联合类型。 */
+export type PrunEvent =
+  | { readonly type: 'run:updated'; readonly run: RunSnapshot }
+  | { readonly type: 'run:log'; readonly runId: string; readonly chunks: readonly LogChunk[] }
+  | { readonly type: 'workspace:changed'; readonly root: string }
+  | { readonly type: 'workspaces:updated'; readonly workspaces: readonly WorkspaceRecord[] }
+  | { readonly type: 'orchestrations:updated'; readonly root: string }
+  | { readonly type: 'tools:updated'; readonly dir: string }
+  | { readonly type: 'heartbeat'; readonly now: number }

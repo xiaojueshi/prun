@@ -1,0 +1,62 @@
+---
+name: prun
+description: 使用独立的本地项目运行器 prun 管理工作区内的 Java (Maven/Gradle) 与前端 (Bun/pnpm/npm/Yarn) 开发服务、编排与运行日志。当用户要求启动、停止、重启本地服务、排查启动报错或端口冲突、或批量重启有改动的服务时使用此技能。
+---
+
+# prun — 本地多项目运行器使用指南
+
+当需要启动、停止、重启本地前后端开发服务或查看服务输出时，**一律通过 `prun` 执行**，不要直接在终端/Bash 中裸跑 `mvn spring-boot:run`、`./mvnw`、`pnpm dev`、`npm run dev` 或 `bun run dev`——裸跑进程脱离统一管理，极易留下占端口的幽灵进程且无法统一启停。
+
+## 1. 接入方式（按优先级）
+
+### 方式 A：Streamable HTTP MCP（推荐，多 Agent 共享单实例）
+确保守护进程已启动（`prun daemon start`），在 Agent 的 MCP 配置中添加：
+```json
+{
+  "mcpServers": {
+    "prun": {
+      "url": "http://127.0.0.1:4567/mcp"
+    }
+  }
+}
+```
+> 提示：直连 HTTP `/mcp` 且已登记多个工作区时，调用工具请显式传入 `root`（工作区绝对路径）。
+
+### 方式 B：极轻 stdio MCP 桥接（零手动启动 Daemon）
+```json
+{
+  "mcpServers": {
+    "prun": {
+      "command": "prun",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+> `prun mcp` 会在 Daemon 未启动时自动后台拉起，并自动将当前工作目录透传为默认 `root`；Agent 会话退出时不会误杀运行中的服务。
+
+### 方式 C：CLI + `--json` 兜底（无 MCP 环境通用）
+```bash
+prun list --json
+prun start <project> --wait --json
+prun logs <project> -n 120 --json
+prun restart --all --changed-only --json
+prun stop <project> --json
+```
+
+## 2. MCP 工具标准工作流（6 个工具）
+
+1. **`project_runner_list`**（操作前先调用）：查看工作区内的项目列表（`id`、类型、角色、默认任务、`launchFrom`、是否就绪）、编排列表以及当前全部运行中服务的 `runId` / `pid` / 监听端口 / URL。
+2. **`project_runner_start`**：按项目名、ID（如 `java:order-service`）或相对路径启动服务；支持 `task` 指定特定任务（如 `install-deps`、`script:build`），需要确认端口就绪后再联调时可传 `waitReady: true`。
+3. **`project_runner_logs`**：读取运行中或已结束服务的尾部日志（支持 `lines` 与 `stream: 'all' | 'stdout' | 'stderr'`），自动返回失败摘要与端口冲突占用进程信息。
+4. **`project_runner_restart`**：重启单个服务（`run` / `project`）或批量并发重启工作区（`all: true`）/ 全局（`global: true`），修改代码后推荐配合 `changedOnly: true` 只重启源码或配置有变动的服务。
+5. **`project_runner_stop`**：停止单个服务（`run` / `project`）、整个工作区（`all: true`）或全局（`global: true`），底层自动终止整棵进程树并清扫逃逸子进程。
+6. **`project_runner_orchestration`**：通过 `action`（`list` / `start` / `stop` / `save` / `delete`）管理一键错峰启动的多服务编排组合。
+
+## 3. 工作目录与排障提示
+
+- **工作目录默认策略**：普通项目与 Maven 多模块子模块默认一律以项目/模块自身目录为 `cwd` 启动。若某 Spring Boot 微服务依赖聚合根的 `bootstrap.yaml`（如 Nacos 共享配置），可在 Web UI（`prun ui`）项目设置中一键切换「从聚合根启动」。
+- **健康检查、升级与残留清扫**：
+  - `prun doctor --json`：检查 Daemon 状态、账本一致性、端口工具与 `mise` 环境。
+  - `prun cleanup --dry-run` / `prun cleanup`：预览或清扫异常遗留的孤儿进程（不会误杀在线 Daemon 正常托管的服务）。
+  - `prun update --check --json` / `prun update`：检查并自动升级 `prun` 二进制（多镜像源回退 + SHA-256 校验，存在运行中服务时不会强杀业务进程）。

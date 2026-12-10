@@ -1,0 +1,140 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布 Tag 名称（例如 v0.1.0；留空时默认取 package.json 版本）'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Resolve tag and semver
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            PKG_VER="$(bun -e 'const pkg = await Bun.file("package.json").json(); console.log(pkg.version)')"
+            TAG="v${PKG_VER}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=${TAG}, version=${VERSION}"
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            os: macos-latest
+            verify_flag: '--verify-native'
+          - target: darwin-x64
+            os: macos-latest
+            verify_flag: ''
+          - target: linux-x64
+            os: ubuntu-latest
+            verify_flag: '--verify-native'
+          - target: linux-arm64
+            os: ubuntu-latest
+            verify_flag: ''
+          - target: windows-x64
+            os: windows-latest
+            verify_flag: '--verify-native'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: |
+          bun install --frozen-lockfile --registry=https://registry.npmjs.org
+          bun install --cwd web --frozen-lockfile --registry=https://registry.npmjs.org
+
+      - name: Build and embed Web UI
+        run: |
+          bun run build:ui
+          bun run embed:ui
+
+      - name: Compile and package binary
+        run: bun run scripts/package-release.ts build --target ${{ matrix.target }} --version ${{ needs.prepare.outputs.version }} --out-dir release-artifacts ${{ matrix.verify_flag }}
+
+      - name: Upload platform artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: prun-${{ matrix.target }}
+          path: release-artifacts/prun-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - prepare
+      - build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and manifest.json
+        run: bun run scripts/package-release.ts manifest --version ${{ needs.prepare.outputs.version }} --tag ${{ needs.prepare.outputs.tag }} --dir release-artifacts
+
+      - name: Inspect release artifacts
+        run: ls -lh release-artifacts && cat release-artifacts/SHA256SUMS.txt && cat release-artifacts/manifest.json
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-artifacts/* --clobber
+          else
+            gh release create "$TAG" release-artifacts/* \
+              --title "prun ${TAG}" \
+              --generate-notes
+          fi

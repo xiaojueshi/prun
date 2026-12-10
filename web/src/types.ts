@@ -1,0 +1,188 @@
+/** 前端视图共享类型定义（与后端 Core/Daemon API 保持严格一致）。 */
+
+export type ProjectRole = 'service' | 'library' | 'aggregator' | 'monorepo' | 'broken'
+export type TaskMode = 'service' | 'oneshot'
+export type RunStatus = 'idle' | 'starting' | 'running' | 'stopping' | 'stopped' | 'exited' | 'failed'
+export type LaunchFrom = 'project' | 'aggregator'
+export type PackageManagerId = 'bun' | 'pnpm' | 'npm' | 'yarn'
+
+export interface PortOwnerInfo {
+  port: number
+  pid: number
+  command: string
+  address: string
+  runId?: string | null
+}
+
+export interface WorkspaceRecord {
+  root: string
+  name: string
+  pinned: boolean
+  addedAt: number
+  lastAccessedAt: number
+  scanDepth?: number
+}
+
+export interface ProjectTask {
+  id: string
+  label: string
+  argv: string[]
+  cwd: string
+  command: string
+  mode: TaskMode
+  service: boolean
+  available: boolean
+  hint: string | null
+}
+
+export interface RunSnapshot {
+  id: string
+  root: string
+  rootName: string
+  projectId: string
+  projectName: string
+  kind: string
+  group: string
+  taskId: string
+  taskLabel: string
+  taskMode: TaskMode
+  command: string
+  cwd: string
+  status: RunStatus
+  pid: number | null
+  pgid: number | null
+  ports: number[]
+  url: string | null
+  startedAt: number
+  readyAt: number | null
+  endedAt: number | null
+  exitCode: number | null
+  signal: string | null
+  stopping: boolean
+  error: string | null
+  errorSummary: string | null
+  errorKind: 'port' | 'error' | 'spawn' | 'reaped' | null
+  portConflict: PortOwnerInfo | null
+  leftover: boolean
+  logFile: string | null
+  persisted: boolean
+}
+
+export interface ProjectDescriptor {
+  id: string
+  kind: string
+  toolchain: string
+  toolchainId: string
+  name: string
+  role: ProjectRole
+  path: string
+  relPath: string
+  group: string
+  groupName: string | null
+  tasks: ProjectTask[]
+  primaryTask: string | null
+  defaultTaskId: string | null
+  customCommand: string | null
+  manager: PackageManagerId | null
+  workingDirectory: string | null
+  launchFrom: LaunchFrom
+  launchCwd: string
+  serviceTaskCount: number
+  ready: boolean
+  missingCommand: string | null
+  reason: string | null
+  meta: Record<string, unknown>
+  lastRun: RunSnapshot | null
+  activeOneshotRun?: RunSnapshot | null
+}
+
+export interface OrchestrationView {
+  id: string
+  name: string
+  autoStart: boolean
+  createdAt: number
+  items: Array<{
+    projectId: string
+    taskId: string | null
+    name: string
+    taskLabel: string | null
+    missing: boolean
+    running: boolean
+  }>
+}
+
+export interface GlobalOverview {
+  totals: {
+    running: number
+    starting: number
+    java: number
+    frontend: number
+    other: number
+    roots: number
+  }
+  roots: Array<{
+    root: string
+    name: string
+    running: number
+    java: number
+    frontend: number
+    total: number
+  }>
+  running: RunSnapshot[]
+  finished: RunSnapshot[]
+}
+
+export interface FullStateSnapshot {
+  now: number
+  workspaces: WorkspaceRecord[]
+  workspace: {
+    root: string
+    name: string
+    scannedAt: number
+    depth: number
+    projects: ProjectDescriptor[]
+    orchestrations: OrchestrationView[]
+  } | null
+  overview: GlobalOverview
+  toolchains: Record<string, { ok: boolean; status: string; hint: string | null; version: string | null }>
+}
+
+export interface LogChunk {
+  t: number
+  s: 'o' | 'e'
+  d: string
+}
+
+export interface MiseToolEntry {
+  name: string
+  command: string
+  effective: string | null
+  effectiveScope: 'global' | 'project' | null
+  global: { active: string | null; source: string | null; versions: string[] }
+  project: { active: string | null; source: string | null; versions: string[] }
+  versions: Array<{
+    version: string
+    installed: boolean
+    active: boolean
+    requested: string | null
+    source: string | null
+    scope: 'global' | 'project' | null
+  }>
+}
+
+export interface MiseOverview {
+  available: boolean
+  version: string | null
+  dir: string
+  tools: MiseToolEntry[]
+  error: string | null
+}
+
+export type PrunEvent =
+  | { type: 'run:updated'; run: RunSnapshot }
+  | { type: 'run:log'; runId: string; chunks: LogChunk[] }
+  | { type: 'workspace:changed'; root: string }
+  | { type: 'workspaces:updated'; workspaces: WorkspaceRecord[] }
+  | { type: 'orchestrations:updated'; root: string }
+  | { type: 'tools:updated'; dir: string }
+  | { type: 'heartbeat'; now: number }
