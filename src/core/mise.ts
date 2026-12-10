@@ -80,39 +80,47 @@ export class MiseManager {
   }
 
   /**
-   * 解析指定工作目录下通过 `mise env --json -C <cwd>` 计算出的运行时环境变量。
+   * 解析指定工作目录下通过 `mise env --json -C <cwd> [tool@ver ...]` 计算出的运行时环境变量。
    * 带 TTL 缓存与 in-flight 并发去重。
    *
    * @param cwd 目标工作目录
+   * @param toolSpecs 可选本次临时指定的工具版本列表（如 `['java@21', 'node@20']`）
    * @returns 需要叠加的环境变量映射；不可用或无额外配置时返回 `undefined`
    */
-  async getRuntimeEnv(cwd: string): Promise<Record<string, string> | undefined> {
+  async getRuntimeEnv(
+    cwd: string,
+    toolSpecs: readonly string[] = [],
+  ): Promise<Record<string, string> | undefined> {
     const normalized = resolve(cwd)
-    const cached = this.envCache.get(normalized)
+    const cleanSpecs = toolSpecs.map((s) => s.trim()).filter((s) => s.length > 0).sort()
+    const cacheKey = cleanSpecs.length > 0 ? `${normalized}::${cleanSpecs.join(',')}` : normalized
+    const cached = this.envCache.get(cacheKey)
     if (cached !== undefined && Date.now() - cached.at < ENV_TTL_MS) {
       return cached.value
     }
-    const inflight = this.envInFlight.get(normalized)
+    const inflight = this.envInFlight.get(cacheKey)
     if (inflight !== undefined) return inflight
 
-    const task = this.computeRuntimeEnv(normalized).finally(() => {
-      this.envInFlight.delete(normalized)
+    const task = this.computeRuntimeEnv(normalized, cleanSpecs, cacheKey).finally(() => {
+      this.envInFlight.delete(cacheKey)
     })
-    this.envInFlight.set(normalized, task)
+    this.envInFlight.set(cacheKey, task)
     return task
   }
 
   /**
-   * 在指定工作目录的运行时上下文中，真执行探测某个命令是否真正可用。
-   *
-   * 同一有效环境签名（`PATH` + `JAVA_HOME`）共享探测缓存与并发去重，
-   * 既能区分不同微服务的独立 JDK 版本，又避免重复派生探测子进程。
+   * 在指定工作目录或给定运行时环境变量上下文中，真执行探测某个命令是否真正可用。
    *
    * @param command 命令名或绝对路径
    * @param cwd 可选目标工作目录（用于加载对应 `mise env`）
+   * @param envOverride 可选已解析好的运行时环境变量覆盖（传入时不再重复调用 `mise env`）
    * @returns 探测结果
    */
-  async probeCommand(command: string, cwd?: string): Promise<ExecutableProbeResult> {
+  async probeCommand(
+    command: string,
+    cwd?: string,
+    envOverride?: Record<string, string>,
+  ): Promise<ExecutableProbeResult> {
     if (typeof command !== 'string' || command.trim().length === 0) {
       return { ok: false, status: 'invalid', executable: null, version: null, hint: '空命令' }
     }
@@ -131,9 +139,11 @@ export class MiseManager {
     }
 
     // `mise` 自身不依赖 `mise env`，直接在系统环境中探测避免循环递归。
-    const runtimeEnv = command === 'mise' || cwd === undefined
-      ? undefined
-      : await this.getRuntimeEnv(cwd)
+    const runtimeEnv = envOverride !== undefined
+      ? envOverride
+      : command === 'mise' || cwd === undefined
+        ? undefined
+        : await this.getRuntimeEnv(cwd)
     const effectivePath = runtimeEnv?.PATH ?? process.env.PATH ?? ''
     const envSignature = hashEnvSignature(effectivePath, runtimeEnv?.JAVA_HOME ?? process.env.JAVA_HOME ?? '')
     const cacheKey = `${command}::${envSignature}`
@@ -250,6 +260,109 @@ export class MiseManager {
   }
 
   /**
+   * 列出本机 `mise` 已安装的全部工具版本及其安装目录路径（供 `RuntimeManager` 融合展示）。
+   *
+   * @returns 已安装工具条目数组；若本机未安装 `mise` 返回空数组
+   */
+  async listInstalledEntries(): Promise<
+    Array<{
+      readonly tool: string
+      readonly version: string
+      readonly installPath: string
+      readonly active: boolean
+    }>
+  > {
+    const probe = await this.probeCommand('mise')
+    if (!probe.ok) return []
+    const res = await runCollect(['mise', 'ls', '--installed', '--json'], os.homedir(), { timeoutMs: 20_000 })
+    if (!res.ok) return []
+    try {
+      const parsed = JSON.parse(res.stdout) as Record<string, unknown>
+      if (parsed === null || typeof parsed !== 'object') return []
+      const entries: Array<{ tool: string; version: string; installPath: string; active: boolean }> = []
+      for (const [tool, list] of Object.entries(parsed)) {
+        if (!Array.isArray(list)) continue
+        for (const item of list) {
+          const rec = (item ?? {}) as Record<string, unknown>
+          const version = typeof rec.version === 'string' ? rec.version.trim() : ''
+          const installPath = typeof rec.install_path === 'string' ? rec.install_path.trim() : ''
+          if (version.length === 0 || installPath.length === 0 || rec.installed === false) continue
+          entries.push({
+            tool,
+            version,
+            installPath,
+            active: rec.active === true,
+          })
+        }
+      }
+      return entries
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * 通过 `mise install <tool>@<version>` 安装指定版本的运行时，并实时输出安装日志。
+   *
+   * @param tool 工具名（如 `java`、`node`）
+   * @param version 版本号（如 `8`、`17`、`21`、`temurin-8`）
+   * @param onOutput 可选实时输出回调（用于透传至服务运行日志抽屉）
+   * @throws 当 `mise` 不可用或安装失败时抛出错误
+   */
+  async installToolVersion(
+    tool: string,
+    version: string,
+    onOutput?: (chunk: string) => void,
+  ): Promise<void> {
+    assertSafeToken(tool, 120, '工具名不合法')
+    assertSafeToken(version, 120, '版本号不合法')
+    const spec = `${tool}@${version}`
+    const probe = await this.probeCommand('mise')
+    if (!probe.ok) {
+      throw new Error(`未检测到 mise，无法自动下载安装 ${spec}`)
+    }
+
+    onOutput?.(`[prun] 正在通过 mise 安装运行环境 ${spec}…\n`)
+    const proc = Bun.spawn(['mise', 'install', spec], {
+      cwd: os.homedir(),
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: process.env,
+    })
+
+    const tailLines: string[] = []
+    const pump = async (stream: ReadableStream<Uint8Array> | null): Promise<void> => {
+      if (stream === null) return
+      const reader = stream.getReader()
+      const decoder = new TextDecoder()
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        const text = decoder.decode(value, { stream: true })
+        onOutput?.(text)
+        for (const line of stripAnsi(text).split(/\r?\n/)) {
+          if (line.trim().length > 0) {
+            tailLines.push(line.trim())
+            if (tailLines.length > 20) tailLines.shift()
+          }
+        }
+      }
+    }
+
+    const [exitCode] = await Promise.all([
+      proc.exited,
+      pump(proc.stdout),
+      pump(proc.stderr),
+    ])
+
+    this.invalidateAll()
+    if (exitCode !== 0) {
+      throw new Error(`mise install ${spec} 失败（exit=${exitCode}）：${tailLines.slice(-3).join(' | ') || '未知错误'}`)
+    }
+    onOutput?.(`[prun] 运行环境 ${spec} 安装完成。\n`)
+  }
+
+  /**
    * 切换指定工具的全局或目录级版本（必要时自动下载安装）。
    *
    * @param params 切换参数
@@ -303,13 +416,18 @@ export class MiseManager {
 
   // ---------------------------------------------------------------- 内部实现
 
-  private async computeRuntimeEnv(cwd: string): Promise<Record<string, string> | undefined> {
+  private async computeRuntimeEnv(
+    cwd: string,
+    toolSpecs: readonly string[],
+    cacheKey: string,
+  ): Promise<Record<string, string> | undefined> {
     const miseExe = Bun.which('mise')
     if (miseExe === null) {
-      this.envCache.set(cwd, { at: Date.now(), value: undefined })
+      this.envCache.set(cacheKey, { at: Date.now(), value: undefined })
       return undefined
     }
-    const res = await runCollect([miseExe, 'env', '--json', '-C', cwd], cwd, { timeoutMs: 15_000 })
+    const argv = [miseExe, 'env', '--json', '-C', cwd, ...toolSpecs]
+    const res = await runCollect(argv, cwd, { timeoutMs: 15_000 })
     let value: Record<string, string> | undefined
     if (res.ok) {
       try {
@@ -327,7 +445,7 @@ export class MiseManager {
         value = undefined
       }
     }
-    this.envCache.set(cwd, { at: Date.now(), value })
+    this.envCache.set(cacheKey, { at: Date.now(), value })
     return value
   }
 

@@ -37,6 +37,8 @@ export interface PrunPaths {
   readonly updateState: string
   /** 局域网模式自动生成的持久化访问令牌文件（权限 `0o600`）。 */
   readonly lanToken: string
+  /** 用户自定义运行环境路径与 `prun` 全局默认版本配置文件。 */
+  readonly runtimes: string
 }
 
 /**
@@ -80,6 +82,7 @@ export function getPrunPaths(overrideHome?: string): PrunPaths {
     auditLogFile: join(logsDir, 'audit.jsonl'),
     updateState: join(home, 'update-state.json'),
     lanToken: join(home, 'lan-token'),
+    runtimes: join(home, 'runtimes.json'),
   }
 }
 
