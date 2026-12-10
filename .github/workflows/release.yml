@@ -126,13 +126,31 @@ jobs:
       - name: Inspect release artifacts
         run: ls -lh release-artifacts && cat release-artifacts/SHA256SUMS.txt && cat release-artifacts/manifest.json
 
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: bash
+        run: |
+          if bun run scripts/changelog.ts extract --version "${{ needs.prepare.outputs.tag }}" --out release-notes.md; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          HAS_NOTES: ${{ steps.notes.outputs.has_notes }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-artifacts/* --clobber
+            if [[ "$HAS_NOTES" == "true" ]]; then
+              gh release edit "$TAG" --notes-file release-notes.md
+            fi
+          elif [[ "$HAS_NOTES" == "true" ]]; then
+            gh release create "$TAG" release-artifacts/* \
+              --title "prun ${TAG}" \
+              --notes-file release-notes.md
           else
             gh release create "$TAG" release-artifacts/* \
               --title "prun ${TAG}" \

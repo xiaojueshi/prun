@@ -25,6 +25,11 @@
 - **内置 CLI 自动更新（ADR-0004）**：
   - 支持 `prun update` 一键升级与 24 小时低打扰版本提示（`--json` 与 `mcp` 通道完全静默）；
   - 通过 Release 静态 `manifest.json` 绕开 GitHub REST API 60 次/小时限流，内置多镜像源自动故障切换与 SHA-256 强制校验，更新时自动保护正在运行的本地服务不断线。
+- **局域网安全访问（ADR-0005）**：
+  - 支持 `prun daemon start --lan`（或 `PRUN_LAN=1`）开启局域网访问，动态放行私网 IP / `*.local` 并默认自动生成持久化访问令牌（`~/.prun/lan-token`），本机 CLI/MCP 零配置直连，局域网 Web UI 自动适配服务 IP 链接与口令锁屏。
+- **项目级环境变量与顺序依赖编排**：
+  - 支持为单个项目配置自定义环境变量键值与可选 `envFile`（优先级 `系统 < envFile < 键值`，Web UI 敏感值默认掩码并支持 `.env` 批量粘贴导入）；
+  - 编排支持逐项勾选「等待就绪（`waitReady`）」，前置服务崩溃或超时自动中止后续依赖启动。
 
 ## 一键安装
 
@@ -68,6 +73,7 @@ bun test
 
 ```bash
 ./dist/prun daemon start         # 启动全局单实例守护进程（默认 127.0.0.1:4567）
+./dist/prun daemon start --lan   # 开启局域网访问（自动生成访问口令并打印局域网链接）
 ./dist/prun ui                   # 在浏览器中打开内置 Web UI
 ./dist/prun list --json          # 列出工作区项目与活跃运行
 ./dist/prun start <project> --wait
@@ -89,10 +95,19 @@ bun test
 - `PRUN_NO_UPDATE_CHECK=1`：关闭交互式 CLI 的 24 小时后台版本检查提示；
 - `GITHUB_TOKEN` / `GH_TOKEN`：可选，仅在回退到 GitHub API 时提升限流配额。
 
+### 发版与变更日志
+
+```bash
+bun run changelog -- --dry-run    # 预览自上个 tag 至今的变更日志
+bun run release 0.2.0             # 更新版本号、自动生成 CHANGELOG.md、提交并打 tag
+```
+
 ## 设计文档
 
+- [CHANGELOG.md](CHANGELOG.md) — 版本变更记录
 - [GLOSSARY.md](GLOSSARY.md) — 领域词汇表
 - [docs/adr/0001-global-daemon-and-local-security.md](docs/adr/0001-global-daemon-and-local-security.md)
 - [docs/adr/0002-project-dir-as-default-cwd.md](docs/adr/0002-project-dir-as-default-cwd.md)
 - [docs/adr/0003-ndjson-streaming-log-storage.md](docs/adr/0003-ndjson-streaming-log-storage.md)
 - [docs/adr/0004-cli-self-update-and-mirror-distribution.md](docs/adr/0004-cli-self-update-and-mirror-distribution.md)
+- [docs/adr/0005-lan-access-and-token-auth.md](docs/adr/0005-lan-access-and-token-auth.md)

@@ -51,11 +51,13 @@ prun stop <project> --json
 3. **`project_runner_logs`**：读取运行中或已结束服务的尾部日志（支持 `lines` 与 `stream: 'all' | 'stdout' | 'stderr'`），自动返回失败摘要与端口冲突占用进程信息。
 4. **`project_runner_restart`**：重启单个服务（`run` / `project`）或批量并发重启工作区（`all: true`）/ 全局（`global: true`），修改代码后推荐配合 `changedOnly: true` 只重启源码或配置有变动的服务。
 5. **`project_runner_stop`**：停止单个服务（`run` / `project`）、整个工作区（`all: true`）或全局（`global: true`），底层自动终止整棵进程树并清扫逃逸子进程。
-6. **`project_runner_orchestration`**：通过 `action`（`list` / `start` / `stop` / `save` / `delete`）管理一键错峰启动的多服务编排组合。
+6. **`project_runner_orchestration`**：通过 `action`（`list` / `start` / `stop` / `save` / `delete`）管理一键错峰或按就绪顺序串联（`waitReady`）的多服务编排组合。
 
-## 3. 工作目录与排障提示
+## 3. 工作目录、环境变量与局域网提示
 
 - **工作目录默认策略**：普通项目与 Maven 多模块子模块默认一律以项目/模块自身目录为 `cwd` 启动。若某 Spring Boot 微服务依赖聚合根的 `bootstrap.yaml`（如 Nacos 共享配置），可在 Web UI（`prun ui`）项目设置中一键切换「从聚合根启动」。
+- **项目级环境变量**：项目设置支持配置 `envFile` 与自定义 `env` 键值（优先级 `系统 < envFile < 键值`），`project_runner_list` 仅返回环境变量键名以防泄露敏感值。
+- **局域网访问**：运行 `prun daemon start --lan` 开启局域网访问与自动持久化口令（本机 CLI/`prun mcp` 自动复用无需手填）。
 - **健康检查、升级与残留清扫**：
   - `prun doctor --json`：检查 Daemon 状态、账本一致性、端口工具与 `mise` 环境。
   - `prun cleanup --dry-run` / `prun cleanup`：预览或清扫异常遗留的孤儿进程（不会误杀在线 Daemon 正常托管的服务）。
