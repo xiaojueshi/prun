@@ -3,6 +3,12 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本 (SemVer)](https://semver.org/lang/zh-CN/) 规范。
 提交记录通过 `bun run changelog` / `bun run release <version>` 自动归类生成，并在发布时同步至 GitHub Release Notes。
 
+## [0.4.1] - 2026-12-15
+
+### 修复 (Fixed)
+
+- **maven**: 修复 IDEA 直起 provided 依赖解析与同聚合根编排拆组竞态 ([8712eb7](https://github.com/xiaojueshi/prun/commit/8712eb79346a34f073f02127d838d870bb73118c))
+
 ## [0.4.0] - 2026-12-15
 
 ### 新增 (Added)
@@ -62,6 +68,7 @@
 - SSE 实时事件流、NDJSON 结构化日志落盘与端口冲突归因诊断
 - 内置 CLI 自动更新（`prun update`），基于 Release 静态 `manifest.json` 绕开 GitHub API 限流，支持多镜像源自动回退与 SHA-256 强制校验
 - 配置 GitHub Actions CI 与 5 平台自动打包发布流水线（`darwin-arm64`、`darwin-x64`、`linux-x64`、`linux-arm64`、`windows-x64`）及跨平台一键安装脚本
+
 
 
 
