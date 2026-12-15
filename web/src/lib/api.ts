@@ -6,6 +6,7 @@ import type {
   FullStateSnapshot,
   LaunchFrom,
   LogChunk,
+  MavenRunMode,
   MiseOverview,
   PackageManagerId,
   PrunEvent,
@@ -153,6 +154,9 @@ export const api = {
       scanDepth?: number | null
       defaults?: {
         launchFrom?: WorkspaceLaunchStrategy | null
+        mavenRunMode?: MavenRunMode | null
+        jvmArgs?: string | null
+        includeProvidedScope?: boolean | null
         manager?: PackageManagerId | null
         envFile?: string | null
         env?: Record<string, string> | null
@@ -229,6 +233,10 @@ export const api = {
       manager?: PackageManagerId | null
       workingDirectory?: string | null
       launchFrom?: LaunchFrom | null
+      mavenRunMode?: MavenRunMode | null
+      mainClass?: string | null
+      jvmArgs?: string | null
+      includeProvidedScope?: boolean | null
       envFile?: string | null
       env?: Record<string, string> | null
       toolVersions?: Record<string, string> | null

@@ -648,6 +648,14 @@ async function handleApiRequest(req: Request, url: URL, ctx: ApiContext): Promis
       launchFrom: body.launchFrom === 'project' || body.launchFrom === 'aggregator' || body.launchFrom === null
         ? body.launchFrom
         : undefined,
+      mavenRunMode: body.mavenRunMode === 'direct' || body.mavenRunMode === 'spring-boot' || body.mavenRunMode === null
+        ? body.mavenRunMode
+        : undefined,
+      mainClass: typeof body.mainClass === 'string' || body.mainClass === null ? body.mainClass : undefined,
+      jvmArgs: typeof body.jvmArgs === 'string' || body.jvmArgs === null ? body.jvmArgs : undefined,
+      includeProvidedScope: typeof body.includeProvidedScope === 'boolean' || body.includeProvidedScope === null
+        ? body.includeProvidedScope
+        : undefined,
       envFile: typeof body.envFile === 'string' || body.envFile === null ? body.envFile : undefined,
       env: body.env === null
         ? null

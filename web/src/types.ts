@@ -5,6 +5,7 @@ export type TaskMode = 'service' | 'oneshot'
 export type RunStatus = 'idle' | 'starting' | 'running' | 'stopping' | 'stopped' | 'exited' | 'failed'
 export type LaunchFrom = 'project' | 'aggregator'
 export type WorkspaceLaunchStrategy = 'auto' | LaunchFrom
+export type MavenRunMode = 'direct' | 'spring-boot'
 export type PackageManagerId = 'bun' | 'pnpm' | 'npm' | 'yarn'
 export type RuntimeToolId = 'java' | 'node' | 'bun' | 'pnpm' | 'maven' | 'gradle'
 export type RuntimeSource =
@@ -20,6 +21,9 @@ export type RuntimeSource =
 
 export interface WorkspaceDefaults {
   launchFrom?: WorkspaceLaunchStrategy
+  mavenRunMode?: MavenRunMode
+  jvmArgs?: string
+  includeProvidedScope?: boolean
   manager?: PackageManagerId
   envFile?: string
   env?: Record<string, string>
@@ -85,6 +89,7 @@ export interface ProjectTask {
   service: boolean
   available: boolean
   hint: string | null
+  strategy?: 'maven-direct'
 }
 
 export interface RunSnapshot {
@@ -139,6 +144,11 @@ export interface ProjectDescriptor {
   workingDirectory: string | null
   launchFrom: LaunchFrom
   launchFromOverride: LaunchFrom | null
+  mavenRunMode?: MavenRunMode
+  mavenRunModeOverride?: MavenRunMode | null
+  mainClass?: string | null
+  jvmArgs?: string | null
+  includeProvidedScope?: boolean | null
   launchCwd: string
   envFile: string | null
   env: Record<string, string>

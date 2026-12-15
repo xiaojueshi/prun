@@ -16,6 +16,7 @@ import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
 import type {
   FullStateSnapshot,
+  MavenRunMode,
   PackageManagerId,
   RuntimeEntry,
   RuntimeOverview,
@@ -103,6 +104,9 @@ interface WorkspaceSettingsModalProps {
     scanDepth: number
     defaults: {
       launchFrom: WorkspaceLaunchStrategy | null
+      mavenRunMode: MavenRunMode | null
+      jvmArgs: string | null
+      includeProvidedScope: boolean | null
       manager: PackageManagerId | null
       envFile: string | null
       env: Record<string, string> | null
@@ -125,6 +129,9 @@ export function WorkspaceSettingsModal({
   const [scanDepth, setScanDepth] = useState(workspace.depth || 4)
   const [pinned, setPinned] = useState(workspace.pinned)
   const [launchFrom, setLaunchFrom] = useState<WorkspaceLaunchStrategy>(workspace.defaults?.launchFrom ?? 'auto')
+  const [mavenRunMode, setMavenRunMode] = useState<MavenRunMode>(workspace.defaults?.mavenRunMode ?? 'direct')
+  const [jvmArgs, setJvmArgs] = useState(workspace.defaults?.jvmArgs ?? '')
+  const [includeProvidedScope, setIncludeProvidedScope] = useState(workspace.defaults?.includeProvidedScope === true)
   const [manager, setManager] = useState<string>(workspace.defaults?.manager ?? '')
   const [envFile, setEnvFile] = useState(workspace.defaults?.envFile ?? '')
   const [toolVersions, setToolVersions] = useState<Record<string, string>>(() => ({
@@ -208,6 +215,9 @@ export function WorkspaceSettingsModal({
   const handleResetDefaults = () => {
     setScanDepth(4)
     setLaunchFrom('auto')
+    setMavenRunMode('direct')
+    setJvmArgs('')
+    setIncludeProvidedScope(false)
     setManager('')
     setEnvFile('')
     setEnvRows([])
@@ -231,6 +241,9 @@ export function WorkspaceSettingsModal({
       scanDepth: Math.max(1, Math.min(8, Math.round(scanDepth) || 4)),
       defaults: {
         launchFrom: launchFrom === 'auto' ? null : launchFrom,
+        mavenRunMode: mavenRunMode === 'direct' ? null : mavenRunMode,
+        jvmArgs: jvmArgs.trim() || null,
+        includeProvidedScope: includeProvidedScope ? true : null,
         manager: manager ? (manager as PackageManagerId) : null,
         envFile: envFile.trim() || null,
         env: Object.keys(envMap).length > 0 ? envMap : null,
@@ -320,6 +333,18 @@ export function WorkspaceSettingsModal({
             </label>
 
             <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">Maven 默认运行模式</span>
+              <select
+                value={mavenRunMode}
+                onChange={(e) => setMavenRunMode(e.target.value as MavenRunMode)}
+                className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+              >
+                <option value="direct">IDEA 直起（零 install，自动加载同仓库兄弟模块）</option>
+                <option value="spring-boot">spring-boot:run（传统 Maven 插件）</option>
+              </select>
+            </label>
+
+            <label className="block space-y-1.5">
               <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">前端默认包管理器</span>
               <select
                 value={manager}
@@ -333,6 +358,26 @@ export function WorkspaceSettingsModal({
                   </option>
                 ))}
               </select>
+            </label>
+
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300">默认 JVM 参数（IDEA 直起）</span>
+              <input
+                value={jvmArgs}
+                onChange={(e) => setJvmArgs(e.target.value)}
+                placeholder="例如：-Xmx512m -Xms256m"
+                className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 font-mono-code text-xs text-zinc-900 outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+              />
+            </label>
+
+            <label className="flex cursor-pointer items-center gap-2 pt-1 text-xs text-zinc-700 sm:col-span-2 dark:text-zinc-300">
+              <input
+                type="checkbox"
+                checked={includeProvidedScope}
+                onChange={(e) => setIncludeProvidedScope(e.target.checked)}
+                className="h-3.5 w-3.5 rounded accent-indigo-600"
+              />
+              <span>IDEA 直起默认包含 provided 依赖（类比 IDEA Include dependencies with &quot;Provided&quot; scope）</span>
             </label>
           </div>
 

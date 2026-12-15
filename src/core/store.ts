@@ -15,6 +15,7 @@ import { sanitizeEnvMap } from './env.ts'
 import { sanitizeToolVersions } from './runtime.ts'
 import type {
   LaunchFrom,
+  MavenRunMode,
   OrchestrationItem,
   OrchestrationRecord,
   PackageManagerId,
@@ -464,6 +465,9 @@ function sanitizeWorkspaceDefaults(value: unknown): WorkspaceDefaults {
   const raw = value as Record<string, unknown>
   const out: {
     launchFrom?: WorkspaceLaunchStrategy
+    mavenRunMode?: MavenRunMode
+    jvmArgs?: string
+    includeProvidedScope?: boolean
     manager?: PackageManagerId
     envFile?: string
     env?: Record<string, string>
@@ -472,6 +476,18 @@ function sanitizeWorkspaceDefaults(value: unknown): WorkspaceDefaults {
 
   if (raw.launchFrom === 'auto' || raw.launchFrom === 'project' || raw.launchFrom === 'aggregator') {
     if (raw.launchFrom !== 'auto') out.launchFrom = raw.launchFrom
+  }
+  if (raw.mavenRunMode === 'direct' || raw.mavenRunMode === 'spring-boot') {
+    if (raw.mavenRunMode !== 'direct') out.mavenRunMode = raw.mavenRunMode
+  }
+  if (typeof raw.jvmArgs === 'string') {
+    const args = raw.jvmArgs.trim()
+    if (args.length > 0 && args.length <= 1000 && !args.includes('\n') && !args.includes('\0')) {
+      out.jvmArgs = args
+    }
+  }
+  if (raw.includeProvidedScope === true) {
+    out.includeProvidedScope = true
   }
   if (typeof raw.manager === 'string' && (PACKAGE_MANAGER_IDS as readonly string[]).includes(raw.manager)) {
     out.manager = raw.manager as PackageManagerId
@@ -503,6 +519,10 @@ function sanitizeProjectSetting(value: unknown): ProjectSetting {
     manager?: PackageManagerId
     workingDirectory?: string
     launchFrom?: LaunchFrom
+    mavenRunMode?: MavenRunMode
+    mainClass?: string
+    jvmArgs?: string
+    includeProvidedScope?: boolean
     envFile?: string
     env?: Record<string, string>
     toolVersions?: Record<string, string>
@@ -529,6 +549,24 @@ function sanitizeProjectSetting(value: unknown): ProjectSetting {
   }
   if (raw.launchFrom === 'project' || raw.launchFrom === 'aggregator') {
     out.launchFrom = raw.launchFrom
+  }
+  if (raw.mavenRunMode === 'direct' || raw.mavenRunMode === 'spring-boot') {
+    out.mavenRunMode = raw.mavenRunMode
+  }
+  if (typeof raw.mainClass === 'string') {
+    const mc = raw.mainClass.trim()
+    if (mc.length > 0 && mc.length <= 300 && /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*$/.test(mc)) {
+      out.mainClass = mc
+    }
+  }
+  if (typeof raw.jvmArgs === 'string') {
+    const args = raw.jvmArgs.trim()
+    if (args.length > 0 && args.length <= 1000 && !args.includes('\n') && !args.includes('\0')) {
+      out.jvmArgs = args
+    }
+  }
+  if (typeof raw.includeProvidedScope === 'boolean') {
+    out.includeProvidedScope = raw.includeProvidedScope
   }
   if (typeof raw.envFile === 'string') {
     const ef = raw.envFile.trim()

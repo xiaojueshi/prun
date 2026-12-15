@@ -204,6 +204,10 @@ export class Orchestrator {
     const skipped: Array<{ projectId: string; reason: string }> = []
     const timeoutSec = orchestration.readyTimeoutSec ?? DEFAULT_READY_TIMEOUT_SEC
 
+    // 同一聚合根下包含 >= 2 个待启动的 IDEA 直起微服务时，合并为单次 Maven Reactor 预编译，
+    // 避免公共兄弟库（如 commons）被重复编译多次。
+    const prebuiltProjectIds = await this.tryBatchPrebuildMavenDirect(root, orchestration)
+
     for (let i = 0; i < orchestration.items.length; i += 1) {
       const item = orchestration.items[i]!
       const waitReady = item.waitReady === true
@@ -214,6 +218,7 @@ export class Orchestrator {
           taskId: item.taskId ?? undefined,
           waitReady,
           waitTimeoutSec: waitReady ? timeoutSec : undefined,
+          skipDirectPrebuild: prebuiltProjectIds.has(item.projectId),
         })
 
         if (waitReady && run.status !== 'running') {
@@ -253,5 +258,98 @@ export class Orchestrator {
       }
     }
     return { started, failed, skipped }
+  }
+
+  private async tryBatchPrebuildMavenDirect(
+    root: string,
+    orchestration: OrchestrationRecord,
+  ): Promise<Set<string>> {
+    const prebuilt = new Set<string>()
+    if (orchestration.items.length < 2) return prebuilt
+
+    let scan: WorkspaceScanResult
+    try {
+      scan = await this.runner.scanWorkspace(root)
+    } catch {
+      return prebuilt
+    }
+    const workspaces = await this.store.listWorkspaces()
+    const wsDefaults = workspaces.find((w) => w.root === root)?.defaults
+
+    interface BatchGroup {
+      readonly aggregatorDir: string
+      readonly includeProvidedScope: boolean
+      readonly mvnCommand: readonly string[]
+      readonly projectToolVersions?: Readonly<Record<string, string>>
+      readonly modulePaths: string[]
+      readonly projectIds: string[]
+    }
+
+    const groups = new Map<string, BatchGroup>()
+    for (const item of orchestration.items) {
+      const project = scan.projects.find((p) => p.id === item.projectId)
+      if (project === undefined) continue
+      if (this.runner.findActiveRun(root, project.id, 'service') !== null) continue
+
+      const wantedTask = item.taskId !== null && item.taskId.trim().length > 0
+        ? item.taskId.trim()
+        : project.primaryTask
+      const task = project.tasks.find((t) => t.id === wantedTask)
+        ?? project.tasks.find((t) => t.label === wantedTask)
+        ?? project.tasks[0]
+      if (task?.strategy !== 'maven-direct') continue
+
+      const aggregatorDir = typeof project.meta.aggregatorDir === 'string' && project.meta.aggregatorDir.length > 0
+        ? project.meta.aggregatorDir
+        : null
+      const modulePath = typeof project.meta.modulePath === 'string' && project.meta.modulePath.length > 0
+        ? project.meta.modulePath
+        : null
+      if (aggregatorDir === null || modulePath === null) continue
+
+      const includeProvidedScope = project.includeProvidedScope ?? wsDefaults?.includeProvidedScope ?? false
+      const mvnCommand = Array.isArray(project.meta.mvnCommand) && project.meta.mvnCommand.length > 0
+        ? (project.meta.mvnCommand as string[])
+        : ['mvn']
+      const toolKey = JSON.stringify(project.effectiveToolVersions ?? {})
+      const groupKey = `${aggregatorDir}::${includeProvidedScope}::${mvnCommand.join('\0')}::${toolKey}`
+
+      let group = groups.get(groupKey)
+      if (group === undefined) {
+        group = {
+          aggregatorDir,
+          includeProvidedScope,
+          mvnCommand,
+          projectToolVersions: project.toolVersions,
+          modulePaths: [],
+          projectIds: [],
+        }
+        groups.set(groupKey, group)
+      }
+      if (!group.modulePaths.includes(modulePath)) {
+        group.modulePaths.push(modulePath)
+      }
+      group.projectIds.push(project.id)
+    }
+
+    for (const group of groups.values()) {
+      if (group.modulePaths.length < 2) continue
+      const res = await this.runner.prebuildMavenDirectGroup({
+        root,
+        aggregatorDir: group.aggregatorDir,
+        modulePaths: group.modulePaths,
+        mvnCommand: group.mvnCommand,
+        includeProvidedScope: group.includeProvidedScope,
+        workspaceToolVersions: wsDefaults?.toolVersions,
+        projectToolVersions: group.projectToolVersions,
+      })
+      if (res.ok) {
+        for (const id of group.projectIds) {
+          prebuilt.add(id)
+        }
+      }
+    }
+
+    return prebuilt
   }
 }

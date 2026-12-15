@@ -13,6 +13,7 @@ import type { ProjectDraft, ToolchainAdapter, ToolchainDescribeContext } from '.
 
 export * from './frontend.ts'
 export * from './gradle.ts'
+export * from './maven-direct.ts'
 export * from './maven.ts'
 export * from './types.ts'
 

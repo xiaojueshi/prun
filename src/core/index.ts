@@ -116,6 +116,7 @@ export class PrunCore {
       mise: this.mise,
       runtime: this.runtime,
       logs: this.logs,
+      tmpDir: this.paths.tmpDir,
       stopGraceMs: options.stopGraceMs,
       readyGraceMs: options.readyGraceMs,
     })

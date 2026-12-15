@@ -13,7 +13,8 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { readdir, stat } from 'node:fs/promises'
+import { readdir, readFile, stat, unlink } from 'node:fs/promises'
+import * as os from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import type { ManagedProcess, PortOwnerInfo } from '../supervisor/platform.ts'
 import type { ProcessSupervisor, ReconcileReport } from '../supervisor/index.ts'
@@ -30,16 +31,28 @@ import type { MiseManager } from './mise.ts'
 import type { RuntimeManager } from './runtime.ts'
 import { findProjectByQuery, type WorkspaceScanner } from './scanner.ts'
 import type { PrunStore } from './store.ts'
+import {
+  buildMavenDirectPrebuildArgv,
+  collectMavenReactorModules,
+  detectJavaMajorVersion,
+  discoverSpringBootMainClasses,
+  prepareClasspathLaunchArgs,
+  resolveDirectClasspath,
+  splitJvmArgs,
+  withAggregatorCompileLock,
+} from './toolchains/maven-direct.ts'
 import { IGNORED_DIRECTORIES } from './toolchains/types.ts'
 import type {
   GlobalOverview,
   LogChunk,
   ProjectDescriptor,
   ProjectKind,
+  ProjectTask,
   PrunEvent,
   RunSnapshot,
   RunStatus,
   TaskMode,
+  WorkspaceDefaults,
 } from './types.ts'
 
 /** 内存保留的已结束运行条数上限。 */
@@ -86,6 +99,8 @@ export interface StartProjectOptions {
   readonly waitReady?: boolean
   /** `waitReady` 最大等待秒数（默认 30 秒）。 */
   readonly waitTimeoutSec?: number
+  /** IDEA 直起模式下是否跳过单模块预编译（供编排器合并预编译后直起复用）。 */
+  readonly skipDirectPrebuild?: boolean
 }
 
 /** 运行器构造选项。 */
@@ -96,6 +111,7 @@ export interface ServiceRunnerOptions {
   readonly mise: MiseManager
   readonly runtime?: RuntimeManager
   readonly logs: LogManager
+  readonly tmpDir?: string
   readonly stopGraceMs?: number
   readonly readyGraceMs?: number
   readonly ringBytesPerStream?: number
@@ -132,6 +148,14 @@ interface InternalRun {
   leftover: boolean
   logFile: string | null
   handle: ManagedProcess | null
+  /** IDEA 直起预编译阶段的子进程句柄（用于 `stopRun` 及时中止编译）。 */
+  prebuildHandle: ManagedProcess | null
+  /** 预编译阶段托管 ID。 */
+  prebuildRunId: string | null
+  /** 是否正处于 IDEA 直起预编译阶段（期间禁止提前判定服务就绪）。 */
+  prebuildActive: boolean
+  /** 本次运行生成的临时文件（`@argfile` / Manifest JAR），进程结束后自动清理。 */
+  tempFiles: string[]
   logStream: RunLogStream | null
   portProbeCancel: (() => void) | null
   readyGraceTimer: ReturnType<typeof setTimeout> | null
@@ -147,6 +171,7 @@ export class ServiceRunner {
   private readonly mise: MiseManager
   private readonly runtime?: RuntimeManager
   private readonly logs: LogManager
+  private readonly tmpDir: string
   private readonly stopGraceMs: number
   private readonly readyGraceMs: number
   private readonly ringBytesPerStream: number
@@ -166,6 +191,7 @@ export class ServiceRunner {
     this.mise = options.mise
     this.runtime = options.runtime
     this.logs = options.logs
+    this.tmpDir = options.tmpDir ?? join(os.tmpdir(), 'prun-tmp')
     this.stopGraceMs = options.stopGraceMs ?? 5000
     this.readyGraceMs = options.readyGraceMs ?? DEFAULT_READY_GRACE_MS
     this.ringBytesPerStream = options.ringBytesPerStream ?? DEFAULT_RING_BYTES_PER_STREAM
@@ -404,6 +430,10 @@ export class ServiceRunner {
       leftover: false,
       logFile,
       handle: null,
+      prebuildHandle: null,
+      prebuildRunId: null,
+      prebuildActive: task.strategy === 'maven-direct',
+      tempFiles: [],
       logStream: null,
       portProbeCancel: null,
       readyGraceTimer: null,
@@ -454,6 +484,24 @@ export class ServiceRunner {
       ...workspaceEnvOverrides,
       ...projectEnvOverrides,
     }
+
+    // Maven IDEA 直起两阶段流水线：先 Reactor 增量编译导出 classpath（不写 ~/.m2），再直起 JVM。
+    if (task.strategy === 'maven-direct') {
+      return this.startMavenDirectRun({
+        run,
+        root,
+        project,
+        task,
+        runCwd,
+        spawnEnv,
+        wsDefaults,
+        logStream,
+        skipDirectPrebuild: options.skipDirectPrebuild === true,
+        waitReady: options.waitReady === true,
+        waitTimeoutSec: options.waitTimeoutSec,
+      })
+    }
+
     const executable = this.mise.resolveExecutable(task.argv[0] ?? '', spawnEnv)
     if (executable === null) {
       const msg = `找不到可执行文件：${task.argv[0] ?? ''}`
@@ -591,15 +639,31 @@ export class ServiceRunner {
     this.stopProbes(run)
     this.emitRunUpdate(run)
 
-    const report = await this.supervisor.stop(runId, this.stopGraceMs)
-    if (report !== null && !report.exited) {
-      run.leftover = true
+    if (run.prebuildHandle !== null && run.prebuildRunId !== null) {
+      const preReport = await this.supervisor.stop(run.prebuildRunId, this.stopGraceMs)
+      if (preReport !== null && !preReport.exited) {
+        run.leftover = true
+      }
+      await Promise.race([run.prebuildHandle.done, Bun.sleep(2000)]).catch(() => undefined)
+      run.prebuildHandle = null
+      run.prebuildRunId = null
     }
 
-    // 等待 done 回调完成状态收尾与历史落盘（带短超时防挂死）。
     if (run.handle !== null) {
+      const report = await this.supervisor.stop(runId, this.stopGraceMs)
+      if (report !== null && !report.exited) {
+        run.leftover = true
+      }
+      // 等待 done 回调完成状态收尾与历史落盘（带短超时防挂死）。
       await Promise.race([run.handle.done, Bun.sleep(2000)])
+    } else if (run.status === 'stopping') {
+      run.endedAt = Date.now()
+      run.status = 'stopped'
+      await this.cleanupTempFiles(run.tempFiles)
+      run.tempFiles = []
+      await run.logStream?.close().catch(() => undefined)
     }
+
     this.emitRunUpdate(run)
     return toPublicRun(run)
   }
@@ -892,14 +956,442 @@ export class ServiceRunner {
       this.stopProbes(run)
     }
     await this.supervisor.stopAll(this.stopGraceMs)
-    await Promise.all(active.map((run) => run.logStream?.close().catch(() => undefined)))
+    await Promise.all(
+      active.map(async (run) => {
+        await this.cleanupTempFiles(run.tempFiles)
+        run.tempFiles = []
+        await run.logStream?.close().catch(() => undefined)
+      }),
+    )
+  }
+
+  /**
+   * 供编排器调用：扫描当前工作区快照（复用运行器内部扫描器）。
+   *
+   * @param root 工作区路径
+   * @returns 工作区扫描结果
+   */
+  async scanWorkspace(root: string): Promise<Awaited<ReturnType<WorkspaceScanner['scan']>>> {
+    return this.scanner.scan(resolve(root), { refresh: true })
+  }
+
+  /**
+   * 供编排器调用：对同一聚合根下的多个 Maven IDEA 直起模块执行单次合并 Reactor 预编译，
+   * 让公共兄弟库（如 `commons`）只编译一次并同时生成全部目标模块的 `target/prun.classpath`。
+   *
+   * @param options 聚合根、模块相对路径列表、Maven 命令前缀、运行环境及 `provided` 开关
+   * @returns 合并预编译结果
+   */
+  async prebuildMavenDirectGroup(options: {
+    readonly root: string
+    readonly aggregatorDir: string
+    readonly modulePaths: readonly string[]
+    readonly mvnCommand: readonly string[]
+    readonly includeProvidedScope: boolean
+    readonly workspaceToolVersions?: Readonly<Record<string, string>>
+    readonly projectToolVersions?: Readonly<Record<string, string>>
+    readonly envOverrides?: Readonly<Record<string, string>>
+  }): Promise<{ ok: boolean; error?: string }> {
+    const compileCwd = resolve(options.aggregatorDir)
+    let runtimeEnv: Record<string, string> | undefined
+    try {
+      if (this.runtime !== undefined) {
+        const resolved = await this.runtime.resolveRuntimeEnv({
+          cwd: compileCwd,
+          workspaceToolVersions: options.workspaceToolVersions,
+          projectToolVersions: options.projectToolVersions,
+          autoInstall: true,
+          strict: true,
+        })
+        runtimeEnv = resolved.env
+      } else {
+        runtimeEnv = await this.mise.getRuntimeEnv(compileCwd)
+      }
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) }
+    }
+
+    const spawnEnv: Record<string, string> = {
+      ...(runtimeEnv ?? {}),
+      ...(options.envOverrides ?? {}),
+    }
+    const prebuildArgv = buildMavenDirectPrebuildArgv({
+      mvn: options.mvnCommand,
+      modulePaths: options.modulePaths,
+      includeProvidedScope: options.includeProvidedScope,
+    })
+    const executable = this.mise.resolveExecutable(prebuildArgv[0] ?? '', spawnEnv)
+    if (executable === null) {
+      return { ok: false, error: `找不到 Maven 可执行文件：${prebuildArgv[0] ?? ''}` }
+    }
+
+    const groupRunId = `prebuild:group:${randomUUID()}`
+    const outputChunks: string[] = []
+    const decoder = new TextDecoder()
+
+    return withAggregatorCompileLock(compileCwd, async () => {
+      try {
+        const handle = await this.supervisor.spawn({
+          runId: groupRunId,
+          argv: [executable, ...prebuildArgv.slice(1)],
+          cwd: compileCwd,
+          env: spawnEnv,
+          root: resolve(options.root),
+          projectId: `prebuild:${basename(compileCwd)}`,
+          projectName: `${basename(compileCwd)} (批量预编译)`,
+          taskId: 'direct-prebuild',
+          command: prebuildArgv.join(' '),
+          onStdout: (chunk) => {
+            if (outputChunks.length < 200) outputChunks.push(decoder.decode(chunk, { stream: true }))
+          },
+          onStderr: (chunk) => {
+            if (outputChunks.length < 200) outputChunks.push(decoder.decode(chunk, { stream: true }))
+          },
+        })
+        const outcome = await handle.done
+        if (outcome.exitCode === 0) {
+          return { ok: true }
+        }
+        const tail = outputChunks.join('').trim().split(/\r?\n/).slice(-12).join('\n')
+        return {
+          ok: false,
+          error: outcome.error ?? (tail.length > 0 ? tail : `批量预编译失败（退出码 ${outcome.exitCode ?? '-'}）`),
+        }
+      } catch (error) {
+        return { ok: false, error: errorMessage(error) }
+      }
+    })
+  }
+
+  // ---------------------------------------------------------------- Maven IDEA 直起流水线
+
+  private async startMavenDirectRun(ctx: {
+    readonly run: InternalRun
+    readonly root: string
+    readonly project: ProjectDescriptor
+    readonly task: ProjectTask
+    readonly runCwd: string
+    readonly spawnEnv: Record<string, string>
+    readonly wsDefaults?: WorkspaceDefaults
+    readonly logStream: RunLogStream
+    readonly skipDirectPrebuild: boolean
+    readonly waitReady: boolean
+    readonly waitTimeoutSec?: number
+  }): Promise<RunSnapshot> {
+    const { run, root, project, task, runCwd, spawnEnv, wsDefaults, logStream } = ctx
+    const encoder = new TextEncoder()
+    const logInfo = (line: string): void => {
+      logStream.pushBytes('o', encoder.encode(`${line}\n`))
+    }
+    const logErr = (line: string): void => {
+      logStream.pushBytes('e', encoder.encode(`${line}\n`))
+    }
+
+    this.emitRunUpdate(run)
+
+    const finalizeEarlyFailure = async (message: string, kind: 'spawn' | 'error' = 'error'): Promise<void> => {
+      run.prebuildActive = false
+      run.prebuildHandle = null
+      run.prebuildRunId = null
+      this.stopProbes(run)
+      await this.cleanupTempFiles(run.tempFiles)
+      run.tempFiles = []
+      run.endedAt = Date.now()
+      run.status = run.stopping ? 'stopped' : 'failed'
+      if (!run.stopping) {
+        run.error = message
+        run.errorSummary = message
+        run.errorKind = kind
+        logErr(`[prun] ${message}`)
+      }
+      await logStream.close()
+      this.pruneMemoryRuns()
+      this.emitRunUpdate(run)
+      await this.logs.recordHistory(toPublicRun(run))
+    }
+
+    const pipeline = (async (): Promise<void> => {
+      const aggregatorDir = typeof project.meta.aggregatorDir === 'string' && project.meta.aggregatorDir.length > 0
+        ? project.meta.aggregatorDir
+        : null
+      const modulePath = typeof project.meta.modulePath === 'string' && project.meta.modulePath.length > 0
+        ? project.meta.modulePath
+        : null
+      const compileCwd = aggregatorDir ?? project.path
+      const mvnCmd = Array.isArray(project.meta.mvnCommand) && project.meta.mvnCommand.length > 0
+        ? (project.meta.mvnCommand as string[])
+        : ['mvn']
+      const includeProvided = project.includeProvidedScope ?? wsDefaults?.includeProvidedScope ?? false
+
+      // 阶段一：Reactor 增量编译 + 导出 classpath（零 install，不写 ~/.m2）。
+      if (!ctx.skipDirectPrebuild) {
+        const prebuildArgv = buildMavenDirectPrebuildArgv({
+          mvn: mvnCmd,
+          modulePaths: aggregatorDir !== null && modulePath !== null ? [modulePath] : undefined,
+          includeProvidedScope: includeProvided,
+        })
+        const mvnExec = this.mise.resolveExecutable(prebuildArgv[0] ?? '', spawnEnv)
+        if (mvnExec === null) {
+          await finalizeEarlyFailure(`找不到 Maven 可执行文件：${prebuildArgv[0] ?? ''}`, 'spawn')
+          return
+        }
+
+        logInfo('[prun] IDEA 直起：正在通过 Maven Reactor 增量编译模块及依赖（不写入 ~/.m2）...')
+        logInfo(`[prun] 编译命令：${prebuildArgv.join(' ')}`)
+
+        const compileOutcome = await withAggregatorCompileLock(compileCwd, async () => {
+          if (run.stopping) return { cancelled: true as const }
+          const prebuildRunId = `prebuild:${run.id}`
+          try {
+            const preHandle = await this.supervisor.spawn({
+              runId: prebuildRunId,
+              argv: [mvnExec, ...prebuildArgv.slice(1)],
+              cwd: compileCwd,
+              env: spawnEnv,
+              root,
+              projectId: project.id,
+              projectName: project.name,
+              taskId: `${task.id}:prebuild`,
+              command: prebuildArgv.join(' '),
+              onStdout: (chunk) => logStream.pushBytes('o', chunk),
+              onStderr: (chunk) => logStream.pushBytes('e', chunk),
+            })
+            run.prebuildHandle = preHandle
+            run.prebuildRunId = prebuildRunId
+            const done = await preHandle.done
+            run.prebuildHandle = null
+            run.prebuildRunId = null
+            return { cancelled: false as const, done }
+          } catch (error) {
+            run.prebuildHandle = null
+            run.prebuildRunId = null
+            return { cancelled: false as const, spawnError: errorMessage(error) }
+          }
+        })
+
+        if (run.stopping || compileOutcome.cancelled) {
+          await finalizeEarlyFailure('预编译已被取消')
+          return
+        }
+        if ('spawnError' in compileOutcome && compileOutcome.spawnError !== undefined) {
+          await finalizeEarlyFailure(`启动 Maven 预编译失败：${compileOutcome.spawnError}`, 'spawn')
+          return
+        }
+        if (compileOutcome.done !== undefined && compileOutcome.done.exitCode !== 0) {
+          run.exitCode = compileOutcome.done.exitCode
+          run.signal = compileOutcome.done.signal
+          const plain = logStream.getBufferedPlainText()
+          const diag = await diagnoseFailure(plain, this.supervisor.adapter)
+          await finalizeEarlyFailure(
+            diag.summary ?? `Maven 预编译失败（退出码 ${compileOutcome.done.exitCode ?? '-'}）`,
+            'error',
+          )
+          return
+        }
+      } else {
+        logInfo('[prun] IDEA 直起：已复用编排批量 Reactor 预编译产物，跳过重复编译')
+      }
+
+      if (run.stopping) {
+        await finalizeEarlyFailure('启动已被取消')
+        return
+      }
+
+      // 阶段二：解析 Workspace Classpath、主类并直起 JVM。
+      const cpFilePath = join(project.path, 'target', 'prun.classpath')
+      let rawCpText: string
+      try {
+        rawCpText = await readFile(cpFilePath, 'utf8')
+      } catch {
+        await finalizeEarlyFailure(`未找到编译生成的 Classpath 文件：${cpFilePath}`)
+        return
+      }
+
+      const reactorModules = aggregatorDir !== null
+        ? await collectMavenReactorModules(aggregatorDir)
+        : []
+      const resolvedCp = resolveDirectClasspath({
+        targetModuleDir: project.path,
+        rawClasspathText: rawCpText,
+        reactorModules,
+      })
+
+      if (resolvedCp.replacedModules.length > 0) {
+        const names = resolvedCp.replacedModules.map((m) => `${m.artifactId} -> ${m.modulePath}/target/classes`)
+        logInfo(`[prun] Workspace Resolution 已直连兄弟模块：${names.join('，')}`)
+      }
+
+      // 确定主类：显式设置 > pom.xml > 源码扫描。
+      const pomMainClass = typeof project.meta.pomMainClass === 'string' && project.meta.pomMainClass.length > 0
+        ? project.meta.pomMainClass
+        : null
+      let mainClass = project.mainClass ?? pomMainClass
+      if (mainClass === null) {
+        const discovered = Array.isArray(project.meta.discoveredMainClasses) && project.meta.discoveredMainClasses.length > 0
+          ? (project.meta.discoveredMainClasses as string[])
+          : await discoverSpringBootMainClasses(project.path)
+        mainClass = discovered[0] ?? null
+      }
+      if (mainClass === null) {
+        await finalizeEarlyFailure(
+          '未能自动识别 Spring Boot 启动主类（@SpringBootApplication），请在项目设置中手动指定 mainClass，或切回 spring-boot:run',
+        )
+        return
+      }
+
+      const javaExecutable = this.mise.resolveExecutable('java', spawnEnv)
+      if (javaExecutable === null) {
+        await finalizeEarlyFailure('找不到 java 可执行文件，请检查 JDK 运行环境配置', 'spawn')
+        return
+      }
+
+      const javaMajor = await detectJavaMajorVersion(javaExecutable, spawnEnv)
+      const cpLaunch = await prepareClasspathLaunchArgs({
+        runId: run.id,
+        tmpDir: this.tmpDir,
+        entries: resolvedCp.entries,
+        javaMajorVersion: javaMajor,
+        isWindows: this.supervisor.adapter.platform === 'win32',
+      })
+      run.tempFiles.push(...cpLaunch.tempFiles)
+
+      // 合并 JVM 参数：默认 UTF-8 / ANSI 配色 + pom.xml + 工作区默认 + 项目覆盖。
+      const pomJvmArgs = splitJvmArgs(typeof project.meta.pomJvmArgs === 'string' ? project.meta.pomJvmArgs : null)
+      const wsJvmArgs = splitJvmArgs(wsDefaults?.jvmArgs)
+      const projJvmArgs = splitJvmArgs(project.jvmArgs)
+      const userJvmArgs = [...pomJvmArgs, ...wsJvmArgs, ...projJvmArgs]
+      const defaultJvmArgs: string[] = []
+      if (!userJvmArgs.some((a) => a.startsWith('-Dfile.encoding='))) {
+        defaultJvmArgs.push('-Dfile.encoding=UTF-8')
+      }
+      if (!userJvmArgs.some((a) => a.startsWith('-Dspring.output.ansi.enabled='))) {
+        defaultJvmArgs.push('-Dspring.output.ansi.enabled=ALWAYS')
+      }
+
+      const pomProgramArgs = splitJvmArgs(
+        typeof project.meta.pomProgramArgs === 'string' ? project.meta.pomProgramArgs : null,
+      )
+      const pomProfiles = Array.isArray(project.meta.pomProfiles)
+        ? (project.meta.pomProfiles as string[]).filter((p) => p.length > 0)
+        : []
+      const hasProfileArg = [...userJvmArgs, ...pomProgramArgs].some(
+        (a) => a.includes('spring.profiles.active'),
+      ) || typeof spawnEnv.SPRING_PROFILES_ACTIVE === 'string'
+      const profileArgs = pomProfiles.length > 0 && !hasProfileArg
+        ? [`--spring.profiles.active=${pomProfiles.join(',')}`]
+        : []
+
+      const javaArgv = [
+        javaExecutable,
+        ...defaultJvmArgs,
+        ...userJvmArgs,
+        ...cpLaunch.cpArgs,
+        mainClass,
+        ...profileArgs,
+        ...pomProgramArgs,
+      ]
+
+      if (run.stopping) {
+        await finalizeEarlyFailure('启动已被取消')
+        return
+      }
+
+      run.command = `java (${cpLaunch.mode}) ${mainClass}`
+      run.prebuildActive = false
+      logInfo(`[prun] 编译完成，直起 JVM：${mainClass}（Java ${javaMajor ?? '?'}，classpath=${cpLaunch.mode}，cwd=${runCwd}）`)
+
+      let handle: ManagedProcess
+      try {
+        handle = await this.supervisor.spawn({
+          runId: run.id,
+          argv: javaArgv,
+          cwd: runCwd,
+          env: spawnEnv,
+          root,
+          projectId: project.id,
+          projectName: project.name,
+          taskId: task.id,
+          command: run.command,
+          onStdout: (chunk) => logStream.pushBytes('o', chunk),
+          onStderr: (chunk) => logStream.pushBytes('e', chunk),
+        })
+      } catch (error) {
+        await finalizeEarlyFailure(`启动 JVM 失败：${errorMessage(error)}`, 'spawn')
+        return
+      }
+
+      run.handle = handle
+      run.pid = handle.pid
+      run.pgid = handle.pgid
+      this.emitRunUpdate(run)
+      this.startServiceReadinessProbe(run)
+
+      const outcome = await handle.done
+      this.stopProbes(run)
+      await this.cleanupTempFiles(run.tempFiles)
+      run.tempFiles = []
+      await logStream.close()
+
+      run.endedAt = Date.now()
+      run.exitCode = outcome.exitCode
+      run.signal = outcome.signal
+      if (outcome.error !== undefined) {
+        run.error = outcome.error
+      }
+      run.status = run.stopping
+        ? 'stopped'
+        : outcome.exitCode === 0
+          ? 'exited'
+          : 'failed'
+
+      const plainText = logStream.getBufferedPlainText()
+      const detectedUrl = extractLocalUrl(plainText)
+      if (detectedUrl !== null) run.url = detectedUrl
+
+      if (run.status === 'failed') {
+        const diag = await diagnoseFailure(plainText, this.supervisor.adapter)
+        run.errorKind = diag.kind ?? (outcome.error ? 'spawn' : 'error')
+        run.errorSummary = diag.summary ?? outcome.error ?? `进程异常退出（退出码 ${outcome.exitCode ?? '-'}）`
+        run.portConflict = diag.portOwner
+      }
+
+      this.pruneMemoryRuns()
+      this.emitRunUpdate(run)
+      await this.logs.recordHistory(toPublicRun(run))
+    })()
+
+    const earlyOutcome = await Promise.race([
+      pipeline.then(() => 'exited' as const),
+      Bun.sleep(EARLY_CRASH_WINDOW_MS).then(() => 'still-alive' as const),
+    ])
+
+    if (earlyOutcome === 'exited' && run.status === 'failed') {
+      throw new RunnerError(
+        500,
+        'start-failed',
+        `${project.name} 启动后立即失败：${run.errorSummary ?? run.error ?? '未知错误'}`,
+        { run: toPublicRun(run) },
+      )
+    }
+
+    if (ctx.waitReady) {
+      const timeoutMs = Math.max(1000, Math.min(300_000, (ctx.waitTimeoutSec ?? 30) * 1000))
+      await this.waitForRunReady(run, timeoutMs)
+    }
+
+    return toPublicRun(run)
+  }
+
+  private async cleanupTempFiles(files: readonly string[]): Promise<void> {
+    if (files.length === 0) return
+    await Promise.all(files.map((file) => unlink(file).catch(() => undefined)))
   }
 
   // ---------------------------------------------------------------- 内部状态机与探测
 
   private handleLogBatch(run: InternalRun, chunks: readonly LogChunk[]): void {
     this.emit({ type: 'run:log', runId: run.id, chunks })
-    if (!isActiveStatus(run.status)) return
+    if (!isActiveStatus(run.status) || run.prebuildActive) return
 
     const joined = chunks.map((c) => c.d).join('')
     let changed = false

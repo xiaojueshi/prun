@@ -259,11 +259,12 @@ export class WorkspaceScanner {
             label: task.label,
             argv: task.argv,
             cwd: task.cwd ?? canonicalDir,
-            command: displayCommand(task.argv, root),
+            command: task.displayCommand ?? displayCommand(task.argv, root),
             mode: task.mode,
             service: task.mode === 'service',
             available,
             hint: available ? null : javaMissing ? javaStatus.hint : status.hint,
+            ...(task.strategy !== undefined ? { strategy: task.strategy } : {}),
           }
         })
 
@@ -315,6 +316,11 @@ export class WorkspaceScanner {
           workingDirectory: override.workingDirectory ?? null,
           launchFrom: effectiveDraft.launchFrom ?? 'project',
           launchFromOverride: override.launchFrom ?? null,
+          ...(effectiveDraft.mavenRunMode !== undefined ? { mavenRunMode: effectiveDraft.mavenRunMode } : {}),
+          mavenRunModeOverride: override.mavenRunMode ?? null,
+          mainClass: override.mainClass ?? null,
+          jvmArgs: override.jvmArgs ?? null,
+          includeProvidedScope: typeof override.includeProvidedScope === 'boolean' ? override.includeProvidedScope : null,
           launchCwd,
           envFile: override.envFile ?? null,
           env: override.env !== undefined ? { ...override.env } : {},

@@ -15,7 +15,13 @@
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
-import type { LaunchFrom } from '../types.ts'
+import type { LaunchFrom, MavenRunMode } from '../types.ts'
+import {
+  discoverSpringBootMainClasses,
+  parsePomCoordinates,
+  parsePomModules,
+  parseSpringBootPluginConfig,
+} from './maven-direct.ts'
 import type { ProjectDraft, TaskDraft, ToolchainAdapter } from './types.ts'
 
 /**
@@ -33,25 +39,6 @@ function findMavenWrapper(dir: string, names: ReadonlySet<string>, isWindows: bo
   }
   if (names.has('mvnw')) return join(dir, 'mvnw')
   return null
-}
-
-/** 解析 XML 首个同名标签内容。 */
-function xmlValue(text: string, tag: string): string | undefined {
-  const match = new RegExp(`<${tag}>\\s*([^<]+?)\\s*</${tag}>`).exec(text)
-  return match === null ? undefined : match[1]?.trim()
-}
-
-/** 提取 `pom.xml` 中 `<modules>` 声明的全部子模块相对路径。 */
-function parseMavenModules(text: string): string[] {
-  const modulesBlock = /<modules>([\s\S]*?)<\/modules>/.exec(text)
-  if (modulesBlock === null || modulesBlock[1] === undefined) return []
-  const result: string[] = []
-  const matches = modulesBlock[1].matchAll(/<module>\s*([^<]+?)\s*<\/module>/g)
-  for (const match of matches) {
-    const rel = match[1]?.trim()
-    if (rel !== undefined && rel.length > 0) result.push(rel)
-  }
-  return result
 }
 
 /** 检测目录（含 Maven 子模块 `src/main/resources`）是否存在 `bootstrap.yaml` 或 `bootstrap.yml`。 */
@@ -85,12 +72,11 @@ export const mavenToolchain: ToolchainAdapter = {
       return null
     }
 
-    // 剔除 <parent> 块后再取自身 <artifactId>/<groupId>/<packaging>，避免读到父工程坐标。
-    const parentBlock = /<parent>[\s\S]*?<\/parent>/.exec(text)?.[0] ?? ''
-    const own = text.replace(parentBlock, '')
-    const packaging = xmlValue(own, 'packaging') ?? 'jar'
-    const artifactId = xmlValue(own, 'artifactId')
-    const groupId = xmlValue(own, 'groupId')
+    const coords = parsePomCoordinates(text)
+    const packaging = coords.packaging
+    const artifactId = coords.artifactId
+    const groupId = coords.groupId
+    const version = coords.version
     const isAggregator = packaging === 'pom'
     const boot = !isAggregator && /spring-boot-maven-plugin/.test(text)
     const isWindows = platform.platform === 'win32'
@@ -135,30 +121,55 @@ export const mavenToolchain: ToolchainAdapter = {
     const runCwd = customCwd ?? defaultCwd
 
     const tasks: TaskDraft[] = []
+    const effectiveMavenRunMode: MavenRunMode = setting?.mavenRunMode ?? workspaceDefaults?.mavenRunMode ?? 'direct'
+    let discoveredMainClasses: string[] = []
+    let pluginCfg: ReturnType<typeof parseSpringBootPluginConfig> = { profiles: [] }
 
     if (boot) {
-      if (effectiveLaunchFrom === 'aggregator' && inside !== null) {
-        tasks.push({
-          id: 'run',
-          label: 'spring-boot:run',
-          argv: [
-            ...mvn,
-            '-pl',
-            inside.modulePath,
-            `-Dspring-boot.run.workingDirectory=${runCwd}`,
-            'spring-boot:run',
-          ],
-          cwd: runCwd,
-          mode: 'service',
-        })
+      pluginCfg = parseSpringBootPluginConfig(text)
+      discoveredMainClasses = await discoverSpringBootMainClasses(dir, text)
+      const resolvedMainClass = setting?.mainClass ?? discoveredMainClasses[0] ?? null
+
+      const directTask: TaskDraft = {
+        id: 'direct',
+        label: 'IDEA 直起',
+        argv: inside !== null
+          ? [...mvn, '-pl', inside.modulePath, '-am', '-DskipTests', 'compile']
+          : [...mvn, '-DskipTests', 'compile'],
+        cwd: runCwd,
+        mode: 'service',
+        strategy: 'maven-direct',
+        displayCommand: resolvedMainClass !== null
+          ? `IDEA 直起 (${resolvedMainClass})`
+          : 'IDEA 直起 (自动探测主类)',
+      }
+
+      const springBootTask: TaskDraft = effectiveLaunchFrom === 'aggregator' && inside !== null
+        ? {
+            id: 'run',
+            label: 'spring-boot:run',
+            argv: [
+              ...mvn,
+              '-pl',
+              inside.modulePath,
+              `-Dspring-boot.run.workingDirectory=${runCwd}`,
+              'spring-boot:run',
+            ],
+            cwd: runCwd,
+            mode: 'service',
+          }
+        : {
+            id: 'run',
+            label: 'spring-boot:run',
+            argv: [...mvn, 'spring-boot:run'],
+            cwd: runCwd,
+            mode: 'service',
+          }
+
+      if (effectiveMavenRunMode === 'spring-boot') {
+        tasks.push(springBootTask, directTask)
       } else {
-        tasks.push({
-          id: 'run',
-          label: 'spring-boot:run',
-          argv: [...mvn, 'spring-boot:run'],
-          cwd: runCwd,
-          mode: 'service',
-        })
+        tasks.push(directTask, springBootTask)
       }
     }
 
@@ -226,7 +237,7 @@ export const mavenToolchain: ToolchainAdapter = {
       })
     }
 
-    const childModulePaths = isAggregator ? parseMavenModules(text) : undefined
+    const childModulePaths = isAggregator ? parsePomModules(text) : undefined
 
     return {
       kind: 'java',
@@ -236,6 +247,7 @@ export const mavenToolchain: ToolchainAdapter = {
       role: isAggregator ? 'aggregator' : boot ? 'service' : 'library',
       tasks,
       launchFrom: effectiveLaunchFrom,
+      mavenRunMode: boot ? effectiveMavenRunMode : undefined,
       childModulePaths,
       aggregatorMeta: isAggregator
         ? {
@@ -247,9 +259,17 @@ export const mavenToolchain: ToolchainAdapter = {
         packaging,
         groupId: groupId ?? null,
         artifactId: artifactId ?? null,
+        version: version ?? null,
         springBoot: boot,
         wrapper: wrapper !== null,
         launchFrom: effectiveLaunchFrom,
+        mavenRunMode: boot ? effectiveMavenRunMode : null,
+        discoveredMainClasses,
+        pomMainClass: pluginCfg.mainClass ?? null,
+        pomJvmArgs: pluginCfg.jvmArgs ?? null,
+        pomProgramArgs: pluginCfg.programArgs ?? null,
+        pomProfiles: pluginCfg.profiles,
+        mvnCommand: mvn,
         autoInferredAggregator,
         canLaunchFromAggregator,
         aggregatorDir: inside?.dir ?? null,

@@ -129,9 +129,13 @@ describe('Core 引擎：工具链、扫描、日志、运行器与编排', () =>
     expect(svc?.role).toBe('service')
     expect(selfSvc?.role).toBe('service')
 
-    // 聚合根有 bootstrap.yaml 且 order-service 无自身 bootstrap.* -> 智能默认从聚合根启动。
+    // 聚合根有 bootstrap.yaml 且 order-service 无自身 bootstrap.* -> 智能默认从聚合根启动，
+    // 且默认主任务为 IDEA 直起（direct），同时保留 spring-boot:run（run）备选。
     expect(svc!.launchFrom).toBe('aggregator')
     expect(svc!.launchCwd).toBe(ws)
+    expect(svc!.primaryTask).toBe('direct')
+    expect(svc!.mavenRunMode).toBe('direct')
+    expect(svc!.tasks.find((t) => t.id === 'direct')?.strategy).toBe('maven-direct')
     expect(svc!.meta.canLaunchFromAggregator).toBe(true)
     expect(svc!.meta.autoInferredAggregator).toBe(true)
     const aggRunTask = svc!.tasks.find((t) => t.id === 'run')!
@@ -144,6 +148,17 @@ describe('Core 引擎：工具链、扫描、日志、运行器与编排', () =>
       `-Dspring-boot.run.workingDirectory=${ws}`,
       'spring-boot:run',
     ])
+
+    // 显式切换为传统 spring-boot:run 后，主任务切回 run，且仍保留 direct 备选。
+    await core.store.saveProjectSetting(ws, svc!.id, { mavenRunMode: 'spring-boot' })
+    core.scanner.invalidate(ws)
+    const scanLegacy = await core.scanner.scan(ws, { refresh: true, scanDepth: 2 })
+    const svcLegacy = scanLegacy.projects.find((p) => p.name === 'order-service')!
+    expect(svcLegacy.primaryTask).toBe('run')
+    expect(svcLegacy.mavenRunMode).toBe('spring-boot')
+    expect(svcLegacy.tasks.some((t) => t.id === 'direct')).toBe(true)
+    await core.store.saveProjectSetting(ws, svc!.id, { mavenRunMode: null })
+    core.scanner.invalidate(ws)
 
     // self-config-service 自带 src/main/resources/bootstrap.yml -> 保持模块自身目录 cwd，向上复用 mvnw。
     expect(selfSvc!.launchFrom).toBe('project')

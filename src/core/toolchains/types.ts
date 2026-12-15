@@ -10,6 +10,7 @@
 import type { PlatformAdapter } from '../../supervisor/platform.ts'
 import type {
   LaunchFrom,
+  MavenRunMode,
   PackageManagerId,
   ProjectKind,
   ProjectRole,
@@ -68,6 +69,10 @@ export interface TaskDraft {
   readonly cwd?: string
   /** 任务模式：`service`（长驻）或 `oneshot`（一次性）。 */
   readonly mode: TaskMode
+  /** 可选特殊执行策略（如 `'maven-direct'` 表示两阶段 IDEA 直起）。 */
+  readonly strategy?: 'maven-direct'
+  /** 可选自定义展示命令行文案（省略时由扫描器按 `argv` 格式化）。 */
+  readonly displayCommand?: string
 }
 
 /** 适配器产出的项目草案。 */
@@ -80,6 +85,8 @@ export interface ProjectDraft {
   readonly tasks: readonly TaskDraft[]
   /** 生效的启动目录模式。 */
   readonly launchFrom?: LaunchFrom
+  /** 生效的 Maven Spring Boot 运行模式。 */
+  readonly mavenRunMode?: MavenRunMode
   /** 若该工程是聚合模块，可声明显式子模块相对路径供扫描器辅助发现。 */
   readonly childModulePaths?: readonly string[]
   /** 供扫描器向子目录传递的聚合元信息（是否存在包装器与 `bootstrap.yaml`）。 */

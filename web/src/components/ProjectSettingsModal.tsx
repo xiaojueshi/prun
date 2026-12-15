@@ -14,7 +14,15 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { api } from '../lib/api'
-import type { LaunchFrom, PackageManagerId, ProjectDescriptor, RuntimeEntry, RuntimeOverview, RuntimeToolId } from '../types'
+import type {
+  LaunchFrom,
+  MavenRunMode,
+  PackageManagerId,
+  ProjectDescriptor,
+  RuntimeEntry,
+  RuntimeOverview,
+  RuntimeToolId,
+} from '../types'
 
 interface EnvRow {
   id: number
@@ -59,6 +67,10 @@ interface ProjectSettingsModalProps {
     manager: PackageManagerId | null
     workingDirectory: string | null
     launchFrom: LaunchFrom | null
+    mavenRunMode: MavenRunMode | null
+    mainClass: string | null
+    jvmArgs: string | null
+    includeProvidedScope: boolean | null
     envFile: string | null
     env: Record<string, string> | null
     toolVersions: Record<string, string> | null
@@ -106,6 +118,12 @@ export function ProjectSettingsModal({
   const [manager, setManager] = useState<string>(project.manager ?? '')
   const [workingDirectory, setWorkingDirectory] = useState(project.workingDirectory ?? '')
   const [launchFromOverride, setLaunchFromOverride] = useState<'' | LaunchFrom>(project.launchFromOverride ?? '')
+  const [mavenRunModeOverride, setMavenRunModeOverride] = useState<'' | MavenRunMode>(project.mavenRunModeOverride ?? '')
+  const [mainClass, setMainClass] = useState(project.mainClass ?? '')
+  const [jvmArgs, setJvmArgs] = useState(project.jvmArgs ?? '')
+  const [includeProvidedOverride, setIncludeProvidedOverride] = useState<'inherit' | 'true' | 'false'>(() =>
+    project.includeProvidedScope === true ? 'true' : project.includeProvidedScope === false ? 'false' : 'inherit',
+  )
   const [envFile, setEnvFile] = useState(project.envFile ?? '')
   const [toolVersions, setToolVersions] = useState<Record<string, string>>(() => ({
     ...(project.toolVersions ?? {}),
@@ -125,6 +143,10 @@ export function ProjectSettingsModal({
   }, [])
 
   const canLaunchFromAggregator = project.meta?.canLaunchFromAggregator === true
+  const isMavenBoot = project.toolchainId === 'maven' && project.meta?.springBoot === true
+  const discoveredMainClasses = Array.isArray(project.meta?.discoveredMainClasses)
+    ? (project.meta.discoveredMainClasses as string[])
+    : []
   const aggregatorDir = typeof project.meta?.aggregatorDir === 'string' ? project.meta.aggregatorDir : null
   const hasBootstrap = project.meta?.aggregatorHasBootstrapYaml === true
   const autoInferredAggregator = project.meta?.autoInferredAggregator === true
@@ -205,6 +227,10 @@ export function ProjectSettingsModal({
     setManager('')
     setWorkingDirectory('')
     setLaunchFromOverride('')
+    setMavenRunModeOverride('')
+    setMainClass('')
+    setJvmArgs('')
+    setIncludeProvidedOverride('inherit')
     setEnvFile('')
     setEnvRows([])
     setToolVersions({})
@@ -227,6 +253,14 @@ export function ProjectSettingsModal({
       manager: project.kind === 'frontend' && manager ? (manager as PackageManagerId) : null,
       workingDirectory: workingDirectory.trim() || null,
       launchFrom: project.toolchainId === 'maven' ? (launchFromOverride || null) : null,
+      mavenRunMode: isMavenBoot ? (mavenRunModeOverride || null) : null,
+      mainClass: isMavenBoot ? (mainClass.trim() || null) : null,
+      jvmArgs: isMavenBoot ? (jvmArgs.trim() || null) : null,
+      includeProvidedScope: isMavenBoot
+        ? includeProvidedOverride === 'inherit'
+          ? null
+          : includeProvidedOverride === 'true'
+        : null,
       envFile: envFile.trim() || null,
       env: Object.keys(envMap).length > 0 ? envMap : null,
       toolVersions: Object.keys(cleanVersions).length > 0 ? cleanVersions : null,
@@ -295,6 +329,76 @@ export function ProjectSettingsModal({
                   聚合根：{aggregatorDir}
                 </p>
               ) : null}
+            </div>
+          ) : null}
+
+          {/* Maven Spring Boot IDEA 直起设置 */}
+          {isMavenBoot ? (
+            <div className="space-y-2.5 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                  Maven IDEA 直起设置（零 install，免跨仓库串包）
+                </span>
+                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                  当前生效：{project.mavenRunMode === 'spring-boot' ? 'spring-boot:run' : 'IDEA 直起'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">运行模式覆盖</span>
+                  <select
+                    value={mavenRunModeOverride}
+                    onChange={(e) => setMavenRunModeOverride(e.target.value as '' | MavenRunMode)}
+                    className="w-full rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-900 outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                  >
+                    <option value="">跟随工作区默认</option>
+                    <option value="direct">固定：IDEA 直起</option>
+                    <option value="spring-boot">固定：spring-boot:run</option>
+                  </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">包含 provided 依赖</span>
+                  <select
+                    value={includeProvidedOverride}
+                    onChange={(e) => setIncludeProvidedOverride(e.target.value as 'inherit' | 'true' | 'false')}
+                    className="w-full rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-900 outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                  >
+                    <option value="inherit">跟随工作区默认</option>
+                    <option value="true">开启（含 provided）</option>
+                    <option value="false">关闭（仅 runtime）</option>
+                  </select>
+                </label>
+              </div>
+
+              <label className="block space-y-1">
+                <span className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">
+                  启动主类（mainClass，留空自动探测 @SpringBootApplication）
+                </span>
+                <input
+                  list="proj-main-classes"
+                  value={mainClass}
+                  onChange={(e) => setMainClass(e.target.value)}
+                  placeholder={discoveredMainClasses[0] ? `自动探测：${discoveredMainClasses[0]}` : '例如：com.example.AdminApplication'}
+                  className="w-full rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 font-mono-code text-xs text-zinc-900 outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                />
+                <datalist id="proj-main-classes">
+                  {discoveredMainClasses.map((cls) => (
+                    <option key={cls} value={cls} />
+                  ))}
+                </datalist>
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300">JVM 参数（可选）</span>
+                <input
+                  value={jvmArgs}
+                  onChange={(e) => setJvmArgs(e.target.value)}
+                  placeholder="例如：-Xmx1024m -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=5005"
+                  className="w-full rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 font-mono-code text-xs text-zinc-900 outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                />
+              </label>
             </div>
           ) : null}
 

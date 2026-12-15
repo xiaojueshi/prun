@@ -34,6 +34,9 @@ export type LaunchFrom = 'project' | 'aggregator'
 /** 工作区级 Maven 多模块启动策略（`auto` 按聚合根是否含 `bootstrap.yaml` 智能推断）。 */
 export type WorkspaceLaunchStrategy = 'auto' | LaunchFrom
 
+/** Maven Spring Boot 运行模式：`direct`（IDEA 风格直起，零 install）或 `spring-boot`（传统插件）。 */
+export type MavenRunMode = 'direct' | 'spring-boot'
+
 /** 支持手动覆盖的前端包管理器标识。 */
 export type PackageManagerId = 'bun' | 'pnpm' | 'npm' | 'yarn'
 
@@ -41,6 +44,12 @@ export type PackageManagerId = 'bun' | 'pnpm' | 'npm' | 'yarn'
 export interface WorkspaceDefaults {
   /** 工作区默认 Maven 多模块启动策略（默认 `'auto'`）。 */
   readonly launchFrom?: WorkspaceLaunchStrategy
+  /** 工作区默认 Maven Spring Boot 运行模式（默认 `'direct'`）。 */
+  readonly mavenRunMode?: MavenRunMode
+  /** 工作区默认 JVM 参数（供 IDEA 直起模式使用）。 */
+  readonly jvmArgs?: string
+  /** 工作区默认是否在 IDEA 直起模式中包含 `provided` 依赖。 */
+  readonly includeProvidedScope?: boolean
   /** 工作区默认前端包管理器。 */
   readonly manager?: PackageManagerId
   /** 工作区共享环境变量文件路径（相对工作区或绝对路径）。 */
@@ -54,6 +63,9 @@ export interface WorkspaceDefaults {
 /** 工作区级默认配置更新补丁（显式传 `null` 表示清除覆盖）。 */
 export interface WorkspaceDefaultsPatch {
   readonly launchFrom?: WorkspaceLaunchStrategy | null
+  readonly mavenRunMode?: MavenRunMode | null
+  readonly jvmArgs?: string | null
+  readonly includeProvidedScope?: boolean | null
   readonly manager?: PackageManagerId | null
   readonly envFile?: string | null
   readonly env?: Readonly<Record<string, string>> | null
@@ -90,6 +102,14 @@ export interface ProjectSetting {
   readonly workingDirectory?: string
   /** Maven 多模块启动位置：`project` 或 `aggregator`。 */
   readonly launchFrom?: LaunchFrom
+  /** Maven Spring Boot 运行模式覆盖：`direct`（IDEA 直起）或 `spring-boot`。 */
+  readonly mavenRunMode?: MavenRunMode
+  /** IDEA 直起模式下显式指定的主类全限定名。 */
+  readonly mainClass?: string
+  /** IDEA 直起模式下附加的 JVM 参数（覆盖或追加在工作区默认 JVM 参数之后）。 */
+  readonly jvmArgs?: string
+  /** IDEA 直起模式下是否包含 `provided` 依赖（类比 IDEA Include provided scope）。 */
+  readonly includeProvidedScope?: boolean
   /** 显式指定的 `.env` 文件路径（绝对路径或相对项目路径）。 */
   readonly envFile?: string
   /** 项目级自定义环境变量键值对（覆盖系统环境与 `envFile`）。 */
@@ -105,6 +125,10 @@ export interface ProjectSettingPatch {
   readonly manager?: PackageManagerId | null
   readonly workingDirectory?: string | null
   readonly launchFrom?: LaunchFrom | null
+  readonly mavenRunMode?: MavenRunMode | null
+  readonly mainClass?: string | null
+  readonly jvmArgs?: string | null
+  readonly includeProvidedScope?: boolean | null
   readonly envFile?: string | null
   readonly env?: Readonly<Record<string, string>> | null
   readonly toolVersions?: Readonly<Record<string, string>> | null
@@ -130,6 +154,8 @@ export interface ProjectTask {
   readonly available: boolean
   /** 不可用时的原因与修复建议。 */
   readonly hint: string | null
+  /** 可选特殊执行策略（如 `'maven-direct'` 表示两阶段 IDEA 直起）。 */
+  readonly strategy?: 'maven-direct'
 }
 
 /** 扫描后的完整项目视图。 */
@@ -170,6 +196,16 @@ export interface ProjectDescriptor {
   readonly launchFrom: LaunchFrom
   /** 单项目显式覆盖的 `launchFrom`（未单独覆盖时为 `null`，表示继承工作区或自动推断）。 */
   readonly launchFromOverride: LaunchFrom | null
+  /** 当前生效的 Maven Spring Boot 运行模式（非 Maven Spring Boot 项目可省略）。 */
+  readonly mavenRunMode?: MavenRunMode
+  /** 单项目显式覆盖的 Maven 运行模式（未覆盖为 `null`）。 */
+  readonly mavenRunModeOverride?: MavenRunMode | null
+  /** 单项目显式指定的 IDEA 直起主类（未覆盖为 `null`）。 */
+  readonly mainClass?: string | null
+  /** 单项目显式配置的 JVM 参数（未覆盖为 `null`）。 */
+  readonly jvmArgs?: string | null
+  /** 单项目显式配置的 `provided` 依赖开关（未覆盖为 `null`）。 */
+  readonly includeProvidedScope?: boolean | null
   /** 该项目默认启动工作目录。 */
   readonly launchCwd: string
   /** 项目显式指定的环境变量文件路径（未配置时为 `null`）。 */
