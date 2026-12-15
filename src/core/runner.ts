@@ -15,7 +15,7 @@
 import { randomUUID } from 'node:crypto'
 import { readdir, readFile, stat, unlink } from 'node:fs/promises'
 import * as os from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, delimiter, join, resolve } from 'node:path'
 import type { ManagedProcess, PortOwnerInfo } from '../supervisor/platform.ts'
 import type { ProcessSupervisor, ReconcileReport } from '../supervisor/index.ts'
 import { loadProjectEnvOverrides } from './env.ts'
@@ -33,6 +33,7 @@ import { findProjectByQuery, type WorkspaceScanner } from './scanner.ts'
 import type { PrunStore } from './store.ts'
 import {
   buildMavenDirectPrebuildArgv,
+  buildMavenDirectProvidedClasspathArgv,
   collectMavenReactorModules,
   detectJavaMajorVersion,
   discoverSpringBootMainClasses,
@@ -1018,29 +1019,34 @@ export class ServiceRunner {
     const prebuildArgv = buildMavenDirectPrebuildArgv({
       mvn: options.mvnCommand,
       modulePaths: options.modulePaths,
-      includeProvidedScope: options.includeProvidedScope,
     })
+    const providedArgv = options.includeProvidedScope
+      ? buildMavenDirectProvidedClasspathArgv({
+          mvn: options.mvnCommand,
+          modulePaths: options.modulePaths,
+        })
+      : null
     const executable = this.mise.resolveExecutable(prebuildArgv[0] ?? '', spawnEnv)
     if (executable === null) {
       return { ok: false, error: `找不到 Maven 可执行文件：${prebuildArgv[0] ?? ''}` }
     }
 
-    const groupRunId = `prebuild:group:${randomUUID()}`
     const outputChunks: string[] = []
     const decoder = new TextDecoder()
 
-    return withAggregatorCompileLock(compileCwd, async () => {
+    const runStep = async (stepArgv: readonly string[], suffix: string): Promise<{ ok: boolean; error?: string }> => {
+      const groupRunId = `prebuild:group:${suffix}:${randomUUID()}`
       try {
         const handle = await this.supervisor.spawn({
           runId: groupRunId,
-          argv: [executable, ...prebuildArgv.slice(1)],
+          argv: [executable, ...stepArgv.slice(1)],
           cwd: compileCwd,
           env: spawnEnv,
           root: resolve(options.root),
           projectId: `prebuild:${basename(compileCwd)}`,
           projectName: `${basename(compileCwd)} (批量预编译)`,
           taskId: 'direct-prebuild',
-          command: prebuildArgv.join(' '),
+          command: stepArgv.join(' '),
           onStdout: (chunk) => {
             if (outputChunks.length < 200) outputChunks.push(decoder.decode(chunk, { stream: true }))
           },
@@ -1060,6 +1066,12 @@ export class ServiceRunner {
       } catch (error) {
         return { ok: false, error: errorMessage(error) }
       }
+    }
+
+    return withAggregatorCompileLock(compileCwd, async () => {
+      const mainRes = await runStep(prebuildArgv, 'runtime')
+      if (!mainRes.ok || providedArgv === null) return mainRes
+      return runStep(providedArgv, 'provided')
     })
   }
 
@@ -1125,11 +1137,17 @@ export class ServiceRunner {
 
       // 阶段一：Reactor 增量编译 + 导出 classpath（零 install，不写 ~/.m2）。
       if (!ctx.skipDirectPrebuild) {
+        const moduleList = aggregatorDir !== null && modulePath !== null ? [modulePath] : undefined
         const prebuildArgv = buildMavenDirectPrebuildArgv({
           mvn: mvnCmd,
-          modulePaths: aggregatorDir !== null && modulePath !== null ? [modulePath] : undefined,
-          includeProvidedScope: includeProvided,
+          modulePaths: moduleList,
         })
+        const providedArgv = includeProvided
+          ? buildMavenDirectProvidedClasspathArgv({
+              mvn: mvnCmd,
+              modulePaths: moduleList,
+            })
+          : null
         const mvnExec = this.mise.resolveExecutable(prebuildArgv[0] ?? '', spawnEnv)
         if (mvnExec === null) {
           await finalizeEarlyFailure(`找不到 Maven 可执行文件：${prebuildArgv[0] ?? ''}`, 'spawn')
@@ -1140,33 +1158,44 @@ export class ServiceRunner {
         logInfo(`[prun] 编译命令：${prebuildArgv.join(' ')}`)
 
         const compileOutcome = await withAggregatorCompileLock(compileCwd, async () => {
-          if (run.stopping) return { cancelled: true as const }
-          const prebuildRunId = `prebuild:${run.id}`
-          try {
-            const preHandle = await this.supervisor.spawn({
-              runId: prebuildRunId,
-              argv: [mvnExec, ...prebuildArgv.slice(1)],
-              cwd: compileCwd,
-              env: spawnEnv,
-              root,
-              projectId: project.id,
-              projectName: project.name,
-              taskId: `${task.id}:prebuild`,
-              command: prebuildArgv.join(' '),
-              onStdout: (chunk) => logStream.pushBytes('o', chunk),
-              onStderr: (chunk) => logStream.pushBytes('e', chunk),
-            })
-            run.prebuildHandle = preHandle
-            run.prebuildRunId = prebuildRunId
-            const done = await preHandle.done
-            run.prebuildHandle = null
-            run.prebuildRunId = null
-            return { cancelled: false as const, done }
-          } catch (error) {
-            run.prebuildHandle = null
-            run.prebuildRunId = null
-            return { cancelled: false as const, spawnError: errorMessage(error) }
+          const spawnPrebuild = async (stepArgv: readonly string[], stepSuffix: string) => {
+            if (run.stopping) return { cancelled: true as const }
+            const prebuildRunId = `prebuild:${run.id}:${stepSuffix}`
+            try {
+              const preHandle = await this.supervisor.spawn({
+                runId: prebuildRunId,
+                argv: [mvnExec, ...stepArgv.slice(1)],
+                cwd: compileCwd,
+                env: spawnEnv,
+                root,
+                projectId: project.id,
+                projectName: project.name,
+                taskId: `${task.id}:prebuild`,
+                command: stepArgv.join(' '),
+                onStdout: (chunk) => logStream.pushBytes('o', chunk),
+                onStderr: (chunk) => logStream.pushBytes('e', chunk),
+              })
+              run.prebuildHandle = preHandle
+              run.prebuildRunId = prebuildRunId
+              const done = await preHandle.done
+              run.prebuildHandle = null
+              run.prebuildRunId = null
+              return { cancelled: false as const, done }
+            } catch (error) {
+              run.prebuildHandle = null
+              run.prebuildRunId = null
+              return { cancelled: false as const, spawnError: errorMessage(error) }
+            }
           }
+
+          const first = await spawnPrebuild(prebuildArgv, 'runtime')
+          if (first.cancelled || ('spawnError' in first && first.spawnError !== undefined)) return first
+          if (first.done !== undefined && first.done.exitCode !== 0) return first
+          if (providedArgv === null || run.stopping) return first
+
+          logInfo('[prun] 正在补充解析 provided 作用域依赖...')
+          logInfo(`[prun] 补充命令：${providedArgv.join(' ')}`)
+          return spawnPrebuild(providedArgv, 'provided')
         })
 
         if (run.stopping || compileOutcome.cancelled) {
@@ -1205,6 +1234,16 @@ export class ServiceRunner {
       } catch {
         await finalizeEarlyFailure(`未找到编译生成的 Classpath 文件：${cpFilePath}`)
         return
+      }
+
+      if (includeProvided) {
+        const providedCpPath = join(project.path, 'target', 'prun.provided.classpath')
+        const providedText = await readFile(providedCpPath, 'utf8').catch(() => '')
+        if (providedText.trim().length > 0) {
+          rawCpText = rawCpText.trim().length > 0
+            ? `${rawCpText}${delimiter}${providedText}`
+            : providedText
+        }
       }
 
       const reactorModules = aggregatorDir !== null

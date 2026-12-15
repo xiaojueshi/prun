@@ -14,6 +14,7 @@ import { join, resolve } from 'node:path'
 import {
   PrunCore,
   buildMavenDirectPrebuildArgv,
+  buildMavenDirectProvidedClasspathArgv,
   collectMavenReactorModules,
   createManifestClasspathJar,
   discoverSpringBootMainClasses,
@@ -256,11 +257,14 @@ describe('Maven IDEA 直起引擎（maven-direct）', () => {
     expect(parseJavaMajorVersion('openjdk version "17.0.10" 2024-01-16')).toBe(17)
     expect(parseJavaMajorVersion('openjdk version "21.0.2"')).toBe(21)
 
-    // Prebuild 命令 scope 标志
-    expect(buildMavenDirectPrebuildArgv({ mvn: ['mvn'], modulePaths: ['a', 'b'], includeProvidedScope: false }))
-      .toContain('-DincludeScope=runtime')
-    expect(buildMavenDirectPrebuildArgv({ mvn: ['mvn'], modulePaths: ['a'], includeProvidedScope: true }))
-      .toContain('-DexcludeScope=test')
+    // Prebuild 命令始终使用 -DincludeScope=runtime（绝不传非法的 -DexcludeScope=test）
+    const mainArgv = buildMavenDirectPrebuildArgv({ mvn: ['mvn'], modulePaths: ['a', 'b'], includeProvidedScope: true })
+    expect(mainArgv).toContain('-DincludeScope=runtime')
+    expect(mainArgv).not.toContain('-DexcludeScope=test')
+    const providedArgv = buildMavenDirectProvidedClasspathArgv({ mvn: ['mvn'], modulePaths: ['a', 'b'] })
+    expect(providedArgv).toContain('-DincludeScope=compile')
+    expect(providedArgv).toContain('-Dmdep.outputFile=target/prun.provided.classpath')
+    expect(providedArgv).not.toContain('compile')
   })
 
   test('端到端：ServiceRunner IDEA 直起 Workspace Resolution 生效且 Orchestrator 合并预编译仅执行 1 次', async () => {
@@ -346,28 +350,52 @@ sleep 10
       )
     }
 
+    // 模拟子模块 gift-admin 自己也带了一份 mvnw，验证编排不会因此拆组或调用子模块 mvnw
+    const subMvnw = join(ws, 'gift-admin', 'mvnw')
+    await writeFile(subMvnw, `#!/bin/sh\necho "SUB_MVNW_CALLED" >> "${mvnLog}"\nexit 1\n`, 'utf8')
+    await chmod(subMvnw, 0o755)
+
     const pollutedCommons = join(m2, 'com', 'github', 'gift-commons', '0.0.1-SNAPSHOT', 'gift-commons-0.0.1-SNAPSHOT.jar')
     const thirdParty = join(m2, 'org', 'demo', 'third', '1.0.0', 'third-1.0.0.jar')
+    const providedJar = join(m2, 'org', 'demo', 'provided-only', '1.0.0', 'provided-only-1.0.0.jar')
 
-    // 模拟 mvnw：记录调用参数，并为 -pl 中的每个模块写出含污染 jar 的 target/prun.classpath
+    // 模拟聚合根 mvnw：记录调用参数，按 -Dmdep.outputFile 写出对应 classpath（拒绝非法 -DexcludeScope=test）
     const fakeMvnw = join(ws, 'mvnw')
     await writeFile(
       fakeMvnw,
       `#!/bin/sh
 echo "MVN:$*" >> "${mvnLog}"
 PL=""
+OUT_FILE="target/prun.classpath"
+SCOPE=""
 while [ $# -gt 0 ]; do
-  if [ "$1" = "-pl" ]; then
-    shift
-    PL="$1"
-  fi
+  case "$1" in
+    -pl)
+      shift
+      PL="$1"
+      ;;
+    -Dmdep.outputFile=*)
+      OUT_FILE="\${1#-Dmdep.outputFile=}"
+      ;;
+    -DincludeScope=*)
+      SCOPE="\${1#-DincludeScope=}"
+      ;;
+    -DexcludeScope=test)
+      echo "ERROR: Excluding every artifact inside test resolution scope" >&2
+      exit 1
+      ;;
+  esac
   shift
 done
 OLDIFS=$IFS
 IFS=,
 for m in $PL; do
   mkdir -p "$m/target/classes"
-  printf '%s:%s' "${pollutedCommons}" "${thirdParty}" > "$m/target/prun.classpath"
+  if [ "$SCOPE" = "compile" ]; then
+    printf '%s:%s' "${pollutedCommons}" "${providedJar}" > "$m/$OUT_FILE"
+  else
+    printf '%s:%s' "${pollutedCommons}" "${thirdParty}" > "$m/$OUT_FILE"
+  fi
 done
 IFS=$OLDIFS
 exit 0
@@ -381,6 +409,7 @@ exit 0
     await core.store.registerWorkspace(ws)
     await core.store.updateWorkspace(ws, {
       defaults: {
+        includeProvidedScope: true,
         env: { PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}` },
       },
     })
@@ -391,7 +420,9 @@ exit 0
     expect(admin.primaryTask).toBe('direct')
     expect(base.primaryTask).toBe('direct')
 
-    // 保存包含两个同聚合根服务的编排并启动，验证合并预编译只执行 1 次 mvnw！
+    // 保存包含两个同聚合根服务的编排并启动：
+    // 1. 即使 gift-admin 自带 mvnw，也统一复用聚合根 mvnw 合并为同一批次（不拆组、不调用 subMvnw）；
+    // 2. 开启 includeProvidedScope 时依次执行 runtime 编译与 compile(provided) 补充解析，共 2 次聚合根 mvnw 调用。
     const { record } = await core.orchestrator.save(ws, {
       name: 'all-services',
       items: [
@@ -404,15 +435,22 @@ exit 0
     expect(res.started.length).toBe(2)
 
     const mvnInvocations = (await readFile(mvnLog, 'utf8')).trim().split('\n')
-    expect(mvnInvocations.length).toBe(1)
+    expect(mvnInvocations.length).toBe(2)
+    expect(mvnInvocations.some((line) => line.includes('SUB_MVNW_CALLED'))).toBe(false)
     expect(mvnInvocations[0]).toContain('-pl gift-admin,gift-base -am')
+    expect(mvnInvocations[0]).toContain('-DincludeScope=runtime')
     expect(mvnInvocations[0]).not.toContain('install')
+    expect(mvnInvocations[1]).toContain('-pl gift-admin,gift-base -am')
+    expect(mvnInvocations[1]).toContain('-DincludeScope=compile')
+    expect(mvnInvocations[1]).toContain('-Dmdep.outputFile=target/prun.provided.classpath')
 
-    // 验证直起 JVM 拿到的 argfile 里已经把 pollutedCommons 替换为 gift-commons/target/classes
+    // 验证直起 JVM 拿到的 argfile 同时包含兄弟模块 target/classes、runtime 依赖与 provided 依赖，且无污染 jar
     const javaInvocations = await readFile(javaArgsLog, 'utf8')
     expect(javaInvocations).toContain('com.github.AdminApplication')
     expect(javaInvocations).toContain('com.github.BaseApplication')
     expect(javaInvocations).toContain(resolve(join(ws, 'gift-commons', 'target', 'classes')))
+    expect(javaInvocations).toContain(resolve(thirdParty))
+    expect(javaInvocations).toContain(resolve(providedJar))
     expect(javaInvocations).not.toContain(pollutedCommons)
 
     await core.orchestrator.stop(ws, record.id)

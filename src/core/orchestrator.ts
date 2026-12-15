@@ -286,6 +286,8 @@ export class Orchestrator {
     }
 
     const groups = new Map<string, BatchGroup>()
+    const aggServiceCount = new Map<string, number>()
+
     for (const item of orchestration.items) {
       const project = scan.projects.find((p) => p.id === item.projectId)
       if (project === undefined) continue
@@ -312,7 +314,10 @@ export class Orchestrator {
         ? (project.meta.mvnCommand as string[])
         : ['mvn']
       const toolKey = JSON.stringify(project.effectiveToolVersions ?? {})
-      const groupKey = `${aggregatorDir}::${includeProvidedScope}::${mvnCommand.join('\0')}::${toolKey}`
+      // 同聚合根不再按 mvnCommand 拆组（统一用聚合根 mvnw 预编译），防止部分模块拆出后并发重编清空 target/classes。
+      const groupKey = `${aggregatorDir}::${includeProvidedScope}::${toolKey}`
+
+      aggServiceCount.set(aggregatorDir, (aggServiceCount.get(aggregatorDir) ?? 0) + 1)
 
       let group = groups.get(groupKey)
       if (group === undefined) {
@@ -333,7 +338,9 @@ export class Orchestrator {
     }
 
     for (const group of groups.values()) {
-      if (group.modulePaths.length < 2) continue
+      // 只要同一聚合根下有 >= 2 个待启动服务，该聚合根下的所有分组都在拉起任何 JVM 前全部预编完成，
+      // 彻底消除“已启动 JVM 读取 target/classes 时另一分组触发 mvn compile 清空目录”的竞态。
+      if ((aggServiceCount.get(group.aggregatorDir) ?? 0) < 2) continue
       const res = await this.runner.prebuildMavenDirectGroup({
         root,
         aggregatorDir: group.aggregatorDir,

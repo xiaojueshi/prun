@@ -821,7 +821,11 @@ export async function prepareClasspathLaunchArgs(options: {
 /**
  * 构造 IDEA 直起前置的 Maven Reactor 编译与 Classpath 导出命令向量（零 `install`）。
  *
- * @param options Maven 命令前缀、可选模块相对路径列表（多模块时必填）及 `provided` 依赖开关
+ * 主预编译始终使用 `-DincludeScope=runtime`（`compile + runtime`）输出 `target/prun.classpath`；
+ * 若需要包含 `provided` 作用域依赖，应紧接着再调用 {@link buildMavenDirectProvidedClasspathArgv}
+ * 导出 `target/prun.provided.classpath` 并与主 classpath 合并去重（`maven-dependency-plugin` 不允许 `-DexcludeScope=test`）。
+ *
+ * @param options Maven 命令前缀、可选模块相对路径列表（多模块时必填）
  * @returns 完整命令向量
  */
 export function buildMavenDirectPrebuildArgv(options: {
@@ -829,9 +833,6 @@ export function buildMavenDirectPrebuildArgv(options: {
   readonly modulePaths?: readonly string[]
   readonly includeProvidedScope?: boolean
 }): string[] {
-  const scopeFlag = options.includeProvidedScope === true
-    ? '-DexcludeScope=test'
-    : '-DincludeScope=runtime'
   const mods = (options.modulePaths ?? []).filter((m) => m.length > 0 && m !== '.')
   if (mods.length > 0) {
     return [
@@ -842,7 +843,7 @@ export function buildMavenDirectPrebuildArgv(options: {
       '-DskipTests',
       'compile',
       'dependency:build-classpath',
-      scopeFlag,
+      '-DincludeScope=runtime',
       '-Dmdep.outputFile=target/prun.classpath',
     ]
   }
@@ -851,8 +852,42 @@ export function buildMavenDirectPrebuildArgv(options: {
     '-DskipTests',
     'compile',
     'dependency:build-classpath',
-    scopeFlag,
+    '-DincludeScope=runtime',
     '-Dmdep.outputFile=target/prun.classpath',
+  ]
+}
+
+/**
+ * 构造 IDEA 直起补充解析 `provided` 作用域依赖的轻量 Maven 命令向量（不重复执行 `compile` 阶段）。
+ *
+ * 输出至 `target/prun.provided.classpath`（`compile + provided + system`），
+ * 与主预编译输出的 `target/prun.classpath`（`compile + runtime`）取并集后即精确等价于
+ * `compile ∪ runtime ∪ provided ∪ system`（彻底排除 `test`）。
+ *
+ * @param options Maven 命令前缀与可选模块相对路径列表
+ * @returns 完整命令向量
+ */
+export function buildMavenDirectProvidedClasspathArgv(options: {
+  readonly mvn: readonly string[]
+  readonly modulePaths?: readonly string[]
+}): string[] {
+  const mods = (options.modulePaths ?? []).filter((m) => m.length > 0 && m !== '.')
+  if (mods.length > 0) {
+    return [
+      ...options.mvn,
+      '-pl',
+      mods.join(','),
+      '-am',
+      'dependency:build-classpath',
+      '-DincludeScope=compile',
+      '-Dmdep.outputFile=target/prun.provided.classpath',
+    ]
+  }
+  return [
+    ...options.mvn,
+    'dependency:build-classpath',
+    '-DincludeScope=compile',
+    '-Dmdep.outputFile=target/prun.provided.classpath',
   ]
 }
 

@@ -111,6 +111,9 @@ export const mavenToolchain: ToolchainAdapter = {
     // 即使在默认的 project 模式下，若模块目录无 mvnw，仍向上复用聚合根的 mvnw 以锁定 Maven 版本。
     const wrapper = ownWrapper ?? inside?.wrapper ?? null
     const mvn = wrapper !== null ? platform.prepareWrapperCommand(wrapper) : ['mvn']
+    // IDEA 直起在聚合根执行 Reactor 预编译时，统一优先使用聚合根 mvnw，避免个别子模块自带 mvnw 导致编排拆组与重复编译。
+    const prebuildWrapper = inside?.wrapper ?? ownWrapper ?? null
+    const prebuildMvn = prebuildWrapper !== null ? platform.prepareWrapperCommand(prebuildWrapper) : ['mvn']
 
     // 自定义 workingDirectory 覆盖（相对路径按项目目录解析）。
     const customCwd = typeof setting?.workingDirectory === 'string' && setting.workingDirectory.trim().length > 0
@@ -134,8 +137,8 @@ export const mavenToolchain: ToolchainAdapter = {
         id: 'direct',
         label: 'IDEA 直起',
         argv: inside !== null
-          ? [...mvn, '-pl', inside.modulePath, '-am', '-DskipTests', 'compile']
-          : [...mvn, '-DskipTests', 'compile'],
+          ? [...prebuildMvn, '-pl', inside.modulePath, '-am', '-DskipTests', 'compile']
+          : [...prebuildMvn, '-DskipTests', 'compile'],
         cwd: runCwd,
         mode: 'service',
         strategy: 'maven-direct',
@@ -269,7 +272,7 @@ export const mavenToolchain: ToolchainAdapter = {
         pomJvmArgs: pluginCfg.jvmArgs ?? null,
         pomProgramArgs: pluginCfg.programArgs ?? null,
         pomProfiles: pluginCfg.profiles,
-        mvnCommand: mvn,
+        mvnCommand: prebuildMvn,
         autoInferredAggregator,
         canLaunchFromAggregator,
         aggregatorDir: inside?.dir ?? null,
