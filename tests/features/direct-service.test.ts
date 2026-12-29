@@ -148,9 +148,10 @@ describe('直接启动服务', () => {
       method: 'tools/call',
       params: { name: 'service_list', arguments: {} },
     })
-    const listText = JSON.stringify(listResp)
+    const listResult = listResp.result as { content: Array<{ text: string }> }
+    const listText = listResult.content.map((item) => item.text).join('\n')
     expect(listText).toContain('ai-demo-api')
-    expect(listText).toContain(dir)
+    expect(listText).toContain(`cwd=${dir}`)
 
     // 3. service_logs 读取输出（验证自定义 env 生效）。
     const logsResp = await callMcpHttp(daemon.meta.url, {
