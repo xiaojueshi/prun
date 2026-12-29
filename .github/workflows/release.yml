@@ -60,13 +60,13 @@ jobs:
             verify_flag: '--verify-native'
           - target: darwin-x64
             os: macos-15-intel
-            verify_flag: ''
+            verify_flag: '--verify-native'
           - target: linux-x64
             os: ubuntu-latest
             verify_flag: '--verify-native'
           - target: linux-arm64
-            os: ubuntu-latest
-            verify_flag: ''
+            os: ubuntu-24.04-arm
+            verify_flag: '--verify-native'
           - target: windows-x64
             os: windows-latest
             verify_flag: '--verify-native'
