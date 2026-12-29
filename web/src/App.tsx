@@ -21,15 +21,8 @@ import {
   Wrench,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { CommandPalette } from './components/CommandPalette'
-import { DirectoryPickerModal } from './components/DirectoryPickerModal'
-import { LogDrawer } from './components/LogDrawer'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { OverviewView } from './components/OverviewView'
-import { ProjectSettingsModal } from './components/ProjectSettingsModal'
-import { ToolsView } from './components/ToolsView'
-import { WorkspaceSettingsModal } from './components/WorkspaceSettingsModal'
-import { WorkspaceView } from './components/WorkspaceView'
 import {
   api,
   bootstrapAuthTokenFromUrl,
@@ -39,6 +32,23 @@ import {
   subscribeEvents,
 } from './lib/api'
 import type { AuthStatus, FullStateSnapshot, LogChunk, ProjectDescriptor, PrunEvent, RunSnapshot } from './types'
+
+// 非首屏组件按需加载：仅在打开日志抽屉、设置弹窗或切换到对应视图时下载并执行对应 chunk。
+const LogDrawer = lazy(() => import('./components/LogDrawer').then((m) => ({ default: m.LogDrawer })))
+const CommandPalette = lazy(() => import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })))
+const ProjectSettingsModal = lazy(() =>
+  import('./components/ProjectSettingsModal').then((m) => ({ default: m.ProjectSettingsModal })),
+)
+const WorkspaceSettingsModal = lazy(() =>
+  import('./components/WorkspaceSettingsModal').then((m) => ({ default: m.WorkspaceSettingsModal })),
+)
+const DirectoryPickerModal = lazy(() =>
+  import('./components/DirectoryPickerModal').then((m) => ({ default: m.DirectoryPickerModal })),
+)
+const ToolsView = lazy(() => import('./components/ToolsView').then((m) => ({ default: m.ToolsView })))
+const WorkspaceView = lazy(() =>
+  import('./components/WorkspaceView').then((m) => ({ default: m.WorkspaceView })),
+)
 
 type ActiveView = 'overview' | 'workspace' | 'tools'
 
@@ -783,14 +793,17 @@ export function App() {
               }}
             />
           ) : view === 'tools' ? (
-            <ToolsView
-              workspaceRoot={activeWorkspace?.root ?? state.workspaces[0]?.root ?? null}
-              projects={activeWorkspace?.projects ?? []}
-              initialDir={toolsDir}
-              onNotify={notify}
-              onChanged={() => void fetchState({ refresh: true })}
-            />
+            <Suspense fallback={<div className="py-20 text-center text-sm text-zinc-500">正在加载…</div>}>
+              <ToolsView
+                workspaceRoot={activeWorkspace?.root ?? state.workspaces[0]?.root ?? null}
+                projects={activeWorkspace?.projects ?? []}
+                initialDir={toolsDir}
+                onNotify={notify}
+                onChanged={() => void fetchState({ refresh: true })}
+              />
+            </Suspense>
           ) : activeWorkspace ? (
+            <Suspense fallback={<div className="py-20 text-center text-sm text-zinc-500">正在加载…</div>}>
             <WorkspaceView
               workspace={activeWorkspace}
               now={now}
@@ -843,6 +856,7 @@ export function App() {
                   .finally(() => setBusy(null))
               }}
             />
+            </Suspense>
           ) : (
             <div className="py-20 text-center text-sm text-zinc-500">
               尚未添加工作区，请点击左侧「+」添加本地代码目录。
@@ -852,30 +866,33 @@ export function App() {
 
         {/* 可伸缩专业日志抽屉 */}
         {logRunId !== null ? (
-          <LogDrawer
-            runId={logRunId}
-            liveChunks={liveLogMap[logRunId]}
-            liveRun={liveRunMap[logRunId] ?? null}
-            now={now}
-            onSelectRun={(nextId) => setLogRunId(nextId)}
-            onClose={() => setLogRunId(null)}
-            onStop={(id) => void handleStopRun(id)}
-            onRestart={(id) => void handleRestartRun(id)}
-            onStartAgain={(run) => void handleStartAgain(run)}
-            onClearLocalChunks={(id) =>
-              setLiveLogMap((prev) => {
-                const next = { ...prev }
-                delete next[id]
-                return next
-              })
-            }
-          />
+          <Suspense fallback={null}>
+            <LogDrawer
+              runId={logRunId}
+              liveChunks={liveLogMap[logRunId]}
+              liveRun={liveRunMap[logRunId] ?? null}
+              now={now}
+              onSelectRun={(nextId) => setLogRunId(nextId)}
+              onClose={() => setLogRunId(null)}
+              onStop={(id) => void handleStopRun(id)}
+              onRestart={(id) => void handleRestartRun(id)}
+              onStartAgain={(run) => void handleStartAgain(run)}
+              onClearLocalChunks={(id) =>
+                setLiveLogMap((prev) => {
+                  const next = { ...prev }
+                  delete next[id]
+                  return next
+                })
+              }
+            />
+          </Suspense>
         ) : null}
       </div>
 
       {/* 项目启动设置弹窗 */}
       {settingsProject !== null && activeWorkspace !== null ? (
-        <ProjectSettingsModal
+        <Suspense fallback={null}>
+          <ProjectSettingsModal
           project={settingsProject}
           saving={busy === `settings:${settingsProject.id}`}
           onClose={() => setSettingsProject(null)}
@@ -893,12 +910,14 @@ export function App() {
               setBusy(null)
             }
           }}
-        />
+          />
+        </Suspense>
       ) : null}
 
       {/* 工作区批量设置弹窗 */}
       {workspaceSettingsOpen && activeWorkspace !== null ? (
-        <WorkspaceSettingsModal
+        <Suspense fallback={null}>
+          <WorkspaceSettingsModal
           workspace={activeWorkspace}
           saving={busy === `ws-settings:${activeWorkspace.root}`}
           onClose={() => setWorkspaceSettingsOpen(false)}
@@ -928,32 +947,41 @@ export function App() {
               setBusy(null)
             }
           }}
-        />
+          />
+        </Suspense>
       ) : null}
 
       {/* 逐层点选本地目录弹窗 */}
-      <DirectoryPickerModal
-        open={addingWs}
-        initialPath={activeWorkspace?.root}
-        existingRoots={(state?.workspaces ?? []).map((w) => w.root)}
-        busy={busy === 'add-ws'}
-        onClose={() => setAddingWs(false)}
-        onSelect={handleSelectWorkspacePath}
-      />
+      {addingWs ? (
+        <Suspense fallback={null}>
+          <DirectoryPickerModal
+            open={addingWs}
+            initialPath={activeWorkspace?.root}
+            existingRoots={(state?.workspaces ?? []).map((w) => w.root)}
+            busy={busy === 'add-ws'}
+            onClose={() => setAddingWs(false)}
+            onSelect={handleSelectWorkspacePath}
+          />
+        </Suspense>
+      ) : null}
 
       {/* Cmd+K 快捷命令面板 */}
-      <CommandPalette
-        open={paletteOpen}
-        state={state}
-        onClose={() => setPaletteOpen(false)}
-        onNavigate={(nextView, root) => {
-          if (root) selectWorkspaceRoot(root)
-          setView(nextView)
-        }}
-        onStartProject={(root, p) => void handleStartProject(root, p)}
-        onStopRun={(id) => void handleStopRun(id)}
-        onOpenLogs={(id) => setLogRunId(id)}
-      />
+      {paletteOpen ? (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={paletteOpen}
+            state={state}
+            onClose={() => setPaletteOpen(false)}
+            onNavigate={(nextView, root) => {
+              if (root) selectWorkspaceRoot(root)
+              setView(nextView)
+            }}
+            onStartProject={(root, p) => void handleStartProject(root, p)}
+            onStopRun={(id) => void handleStopRun(id)}
+            onOpenLogs={(id) => setLogRunId(id)}
+          />
+        </Suspense>
+      ) : null}
     </div>
   )
 }
