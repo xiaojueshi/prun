@@ -767,7 +767,7 @@ function openInBrowser(url: string): void {
       ? ['cmd.exe', ['/c', 'start', '', url]]
       : ['xdg-open', [url]]
   try {
-    const child = spawn(cmd, args, { detached: true, stdio: 'ignore' })
+    const child = spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true })
     child.unref()
   } catch {
     // 无图形环境时静默回退为打印 URL。

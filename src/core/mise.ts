@@ -328,6 +328,7 @@ export class MiseManager {
       stdout: 'pipe',
       stderr: 'pipe',
       env: process.env,
+      windowsHide: true,
     })
 
     const tailLines: string[] = []
@@ -608,6 +609,7 @@ async function runCollect(
       stdout: 'pipe',
       stderr: 'pipe',
       env: options.env !== undefined ? { ...process.env, ...options.env } : process.env,
+      windowsHide: true,
     })
     const timer = setTimeout(() => {
       try {

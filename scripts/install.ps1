@@ -8,6 +8,8 @@
 #   $env:PRUN_UPDATE_DIRECT  设为 "1" 强制仅走 GitHub 官方直连
 
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 的进度条会显著拖慢 Invoke-WebRequest 下载；统一关闭进度显示。
+$ProgressPreference = 'SilentlyContinue'
 
 $Repo = if ($env:PRUN_REPO) { $env:PRUN_REPO } else { 'xiaojueshi/prun' }
 $InstallDir = if ($env:PRUN_INSTALL_DIR) { $env:PRUN_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'prun\bin' }
@@ -33,6 +35,14 @@ function Get-Mirrors {
     'https://gh-proxy.com',
     'https://hk.gh-proxy.com'
   )
+}
+
+function ConvertTo-Text([object]$Content) {
+  # Windows PowerShell 5.1 对 application/octet-stream 响应的 .Content 是 byte[]；
+  # PowerShell 7 则是 string，需分别处理，否则 -split 会把字节数组按数值拆分导致解析失败。
+  if ($Content -is [byte[]]) { return [System.Text.Encoding]::UTF8.GetString($Content) }
+  if ($null -eq $Content) { return '' }
+  return [string]$Content
 }
 
 function Build-MirroredUrl([string]$RawUrl, [string]$Mirror) {
@@ -63,7 +73,8 @@ try {
     $url = Build-MirroredUrl $SumsRawUrl $m
     try {
       $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 15
-      foreach ($line in ($resp.Content -split "`r?`n")) {
+      $contentText = ConvertTo-Text $resp.Content
+      foreach ($line in ($contentText -split "`r?`n")) {
         if ($line -match '^([a-fA-F0-9]{64})\s+\*?(.+)$') {
           $fileName = [System.IO.Path]::GetFileName($Matches[2].Trim())
           if ($fileName -eq $Asset) {
@@ -129,6 +140,9 @@ try {
   }
 
   $ver = & $TargetExe --version
+  if ($LASTEXITCODE -ne 0 -or -not $ver) {
+    throw "安装后自检失败：$TargetExe --version 返回异常（exit=$LASTEXITCODE），请确认安装包与系统架构匹配"
+  }
   Write-Host "安装成功：$ver -> $TargetExe"
 } finally {
   Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue
