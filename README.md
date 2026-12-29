@@ -25,7 +25,7 @@
 
 ## 核心特性
 
-- **单文件零依赖交付**：React + Tailwind + Vite Web UI 内嵌进二进制，通过 `bun build --compile` 编成单个可执行文件 `prun`。
+- **单文件零依赖交付**：React + Tailwind + Vite Web UI 内嵌进二进制，通过 Bun 1.5+ 的 `bun build --compile --aot` 编成单个可执行文件 `prun`（宿主机平台启用 AOT，启动更快、体积更小；跨平台交叉打包自动回退 JIT）。
 - **防幽灵进程与崩溃自愈**：
   - POSIX 独立进程组（`pgid === pid`）+ `__PRUN_RUN_ID` 追踪标记，`SIGTERM(-pgid)` → 宽限期 → `SIGKILL(-pgid)` → 逃逸子进程清扫；
   - Windows `taskkill /PID <pid> /T /F` 进程树终止 + CIM 启动时间校验 + `netstat -ano` 端口归因；
@@ -317,7 +317,29 @@ prun --version
 prun --help
 ```
 
-**通用选项**：`--json`（结构化输出）、`--root <dir>`（指定工作区目录，默认当前目录）、`--home <dir>`（覆盖数据目录）、`--host <host>`、`--port <port>`、`--token <token>`。
+**通用选项**：`--json`（结构化输出）、`--root <dir>`（指定工作区目录，默认当前目录）、`--home <dir>`（覆盖数据目录）、`--host <host>`、`--port <port>`、`--token <token>`、`--lan`、`--lan-no-auth`。
+
+### 子命令说明
+
+| 命令 | 作用与常用参数 |
+| --- | --- |
+| `prun daemon start` | 启动全局单实例 Daemon（`-f` / `--foreground` 前台运行；`--lan` 开启局域网；`--lan-no-auth` 关闭局域网鉴权；`--token <token>` 指定口令；`--host` / `--port` 覆盖监听地址） |
+| `prun daemon status` | 查看 Daemon 运行状态、监听地址、RSS、局域网链接与口令 |
+| `prun daemon restart` | 优雅停止后重新拉起 Daemon（支持 `--lan` / `--lan-no-auth` / `--token`） |
+| `prun daemon stop` | 优雅停止 Daemon，并一并停止全部托管服务、Web UI、REST API、SSE 与 `/mcp` |
+| `prun ui` | 复用或自动拉起 Daemon 并在浏览器打开 Web UI（`--root <dir>` 登记工作区；`--no-open` 不打开浏览器） |
+| `prun mcp` | 启动极轻 stdio MCP 桥接（自动拉起 Daemon 并复用本机口令）；`--root <dir>` 设默认工作区 |
+| `prun list` | 列出当前工作区项目与运行中的服务（`--refresh` 强制重新扫描） |
+| `prun start` | 启动项目服务或任务，支持 `--task <id>`、`--wait` / `--wait-ready`、`--wait-timeout <sec>`；`--orchestration <name\|id>` 启动编排 |
+| `prun stop` | 停止指定 `runId` / 项目，或 `--all` / `--global` 停止当前工作区 / 全局服务；`--orchestration <name\|id>` 按编排停止 |
+| `prun restart` | 重启指定服务、工作区全部服务（`--all` / `--global`），或批量重启（`--changed-only` / `--changedOnly` 仅重启改动项） |
+| `prun logs` | 查看日志，`-n` / `--lines <lines>` 指定行数，`-f` / `--follow` 实时跟踪，`--stream all\|stdout\|stderr` 过滤输出流 |
+| `prun doctor` | 在线或离线体检：Daemon、账本、平台进程组/端口工具、`mise` 与残留孤儿进程 |
+| `prun cleanup` | 清扫孤儿进程；`--dry-run` / `--dryRun` 仅预览，`--all` 先停止 Daemon 再全量清理 |
+| `prun update` | 检查并自更新：`--check` 仅检查，`--version <tag>` / 位置参数指定版本，`--mirror <url>`、`--direct`、`--force`、`--restart-daemon`、`--target-path <path>`、`--repo <owner/repo>` |
+| `prun --version` / `prun --help` | 输出版本号 / 完整命令帮助（`-v` / `-h` 为短别名） |
+
+> 说明：命令解析器同时接受部分 camelCase 别名（如 `--wait-ready`、`--changedOnly`、`--dryRun`）；`prun update` 的 `--target-path` 与 `--repo` 用于指定替换目标路径与更新源仓库（通常只需默认值）。
 
 ---
 
@@ -388,7 +410,7 @@ prun update --restart-daemon                # 升级后强制立即重启 Daemon
 bun install
 bun install --cwd web
 
-# 构建 Web UI、内嵌静态产物并编译单文件二进制 dist/prun
+# 构建 Web UI、内嵌静态产物并编译单文件二进制 dist/prun（需 Bun 1.5+，本机平台自动启用 --aot）
 bun run build
 
 # 前后端类型检查（依赖已生成的 src/generated/ui-assets.ts）

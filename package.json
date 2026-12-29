@@ -19,7 +19,7 @@
     "typecheck:web": "bun run --cwd web typecheck",
     "build:ui": "bun run --cwd web build",
     "embed:ui": "bun run scripts/embed-ui.ts",
-    "build:bin": "bun build src/index.ts --compile --minify --outfile dist/prun",
+    "build:bin": "bun build src/index.ts --compile --aot --minify --outfile dist/prun",
     "build": "bun run build:ui && bun run embed:ui && bun run build:bin",
     "package:release": "bun run scripts/package-release.ts",
     "changelog": "bun run scripts/changelog.ts",

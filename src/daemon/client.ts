@@ -289,7 +289,7 @@ export class DaemonClient {
 }
 
 /**
- * 判断当前进程是否是经 `bun build --compile` 打包的单文件可执行二进制。
+ * 判断当前进程是否是经 `bun build --compile`（AOT 或 JIT 模式）打包的单文件可执行二进制。
  * 编译产物下 `process.argv[1]` 通常是 `/$bunfs/...` 或指向自身而非 `.ts`/`.js` 源码脚本。
  */
 export function isCompiledPrunBinary(): boolean {

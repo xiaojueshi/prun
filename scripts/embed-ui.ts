@@ -1,6 +1,6 @@
 /**
  * 将 `web/dist` 中的全部前端静态产物内嵌为 TypeScript 模块（`src/generated/ui-assets.ts`），
- * 使 `bun build --compile` 生成的单一可执行二进制 `prun` 零外部静态文件依赖。
+ * 使 `bun build --compile`（AOT 或 JIT 模式）生成的单一可执行二进制 `prun` 零外部静态文件依赖。
  *
  * @module scripts/embed-ui
  */
