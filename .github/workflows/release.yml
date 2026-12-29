@@ -24,6 +24,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: 6847e7b9d040f8c847087fe39dce4b0f7c6d0c6e
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -56,7 +58,7 @@ jobs:
       matrix:
         include:
           - target: darwin-arm64
-            os: macos-15
+            os: macos-26
             verify_flag: '--verify-native'
           - target: darwin-x64
             os: macos-15-intel
@@ -73,6 +75,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: 6847e7b9d040f8c847087fe39dce4b0f7c6d0c6e
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -108,6 +112,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: 6847e7b9d040f8c847087fe39dce4b0f7c6d0c6e
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
