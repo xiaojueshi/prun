@@ -59,7 +59,7 @@ jobs:
             os: macos-latest
             verify_flag: '--verify-native'
           - target: darwin-x64
-            os: macos-latest
+            os: macos-15-intel
             verify_flag: ''
           - target: linux-x64
             os: ubuntu-latest
