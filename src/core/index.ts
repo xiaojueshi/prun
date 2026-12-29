@@ -150,6 +150,7 @@ export class PrunCore {
     refresh?: boolean
     allowAuto?: boolean
   } = {}): Promise<FullStateSnapshot> {
+    const overview = await this.runner.buildOverview()
     // 保持 GET /api/state 为纯只读操作，绝不隐式写入 workspaces.json（防止删除工作区后被刷新/竞态复活）。
     const workspaces = await this.store.listWorkspaces()
     const requestedRoot = options.root !== undefined && options.root.trim().length > 0
@@ -157,7 +158,6 @@ export class PrunCore {
       : undefined
     const targetRoot = requestedRoot ?? workspaces[0]?.root
 
-    const overview = await this.runner.buildOverview()
     if (targetRoot === undefined) {
       return {
         now: Date.now(),

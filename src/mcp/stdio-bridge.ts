@@ -14,7 +14,7 @@ import { DaemonClient, type DaemonClientOptions } from '../daemon/client.ts'
 
 /** stdio 桥接启动选项。 */
 export interface StdioBridgeOptions extends DaemonClientOptions {
-  /** 可选默认工作区目录，默认取当前桥接进程的 `process.cwd()`。 */
+  /** 可选默认工作区/工作目录，默认取当前桥接进程的 `process.cwd()`。 */
   readonly defaultRoot?: string
 }
 

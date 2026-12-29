@@ -17,6 +17,7 @@
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { isIP } from 'node:net'
 import * as os from 'node:os'
 import { dirname, join, parse, resolve } from 'node:path'
 import { PrunCore, RunnerError, type FullStateSnapshot } from '../core/index.ts'
@@ -72,6 +73,8 @@ export interface StartDaemonOptions {
   readonly lan?: boolean
   /** 局域网模式下是否显式关闭强制 Token 鉴权（极少数受控内网场景使用，默认 `false`）。 */
   readonly lanNoAuth?: boolean
+  /** 启用已授权 MCP 的自由命令工具及已鉴权远程 REST 直接启动（环境变量为 `PRUN_ALLOW_MCP_COMMANDS=1`）。 */
+  readonly allowMcpCommands?: boolean
   /** 可选额外允许的开发环境 Origin（仅本地联调 Vite dev server 时使用）。 */
   readonly devOrigin?: string
   /** 是否注册进程级 `SIGINT` / `SIGTERM` 优雅关闭钩子（测试内嵌启动时可设 `false`）。 */
@@ -109,6 +112,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
   const port = options.port ?? parsePortEnv(process.env.PRUN_PORT) ?? DEFAULT_DAEMON_PORT
   const lanNoAuth = options.lanNoAuth === true || parseBoolEnv(process.env.PRUN_LAN_NO_AUTH)
   const devOrigin = options.devOrigin ?? process.env.PRUN_DEV_ORIGIN ?? ''
+  const allowMcpCommands = options.allowMcpCommands ?? (process.env.PRUN_ALLOW_MCP_COMMANDS === '1')
 
   const core = new PrunCore({
     prunHome: options.prunHome,
@@ -237,12 +241,12 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
       hostname: host,
       port,
       idleTimeout: 120,
-      fetch: async (req) => {
+      fetch: async (req, listener) => {
         if (shuttingDown) {
           return jsonResponse(503, { error: 'shutting-down', message: '守护进程正在关闭' })
         }
 
-        const actualPort = server?.port ?? port
+        const actualPort = listener.port ?? port
         const currentLanIps = lanRequested ? listLanIpv4Addresses() : localLanIps
         const lanUrls = lanRequested ? currentLanIps.map((ip) => `http://${ip}:${actualPort}`) : []
 
@@ -290,22 +294,24 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
         }
 
         // 3. PRUN_TOKEN 鉴权（保护 /api、/events 与 /mcp；根页面静态资源与 /api/auth/status 免鉴权以便展示锁屏输入）。
-        if (
-          token.length > 0
-          && (pathname.startsWith('/api/') || pathname === '/events' || pathname === '/mcp')
-        ) {
-          const bearer = req.headers.get('authorization')?.replace(/^Bearer\s+/i, '').trim() ?? ''
-          const queryToken = url.searchParams.get('token') ?? ''
-          if (bearer !== token && queryToken !== token) {
-            return jsonResponse(401, { error: 'unauthorized', message: '缺少或无效的访问令牌（PRUN_TOKEN）' })
-          }
+        const tokenRequired = token.length > 0
+        const bearer = req.headers.get('authorization')?.replace(/^Bearer\s+/i, '').trim() ?? ''
+        const authenticated = tokenRequired && (bearer === token || url.searchParams.get('token') === token)
+        if (tokenRequired && !authenticated && (pathname.startsWith('/api/') || pathname === '/events' || pathname === '/mcp')) {
+          return jsonResponse(401, { error: 'unauthorized', message: '缺少或无效的访问令牌（PRUN_TOKEN）' })
         }
 
+        const isLocalPeer = isLoopbackPeer(listener.requestIP(req)?.address)
+        const canAccessCommands = isLocalPeer || authenticated
         try {
           // Streamable HTTP MCP 通道
           if (pathname === '/mcp') {
             const defaultRoot = req.headers.get('x-prun-default-root') ?? undefined
-            const mcpServer = createPrunMcpServer({ core, defaultRoot })
+            const mcpServer = createPrunMcpServer({
+              core,
+              defaultRoot,
+              allowCommands: allowMcpCommands && canAccessCommands,
+            })
             const transport = new WebStandardStreamableHTTPServerTransport({
               sessionIdGenerator: undefined,
               enableJsonResponse: true,
@@ -365,7 +371,9 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
               startedAt,
               host,
               port: actualPort,
-              tokenRequired: token.length > 0,
+              tokenRequired,
+              allowCommandStart: isLocalPeer || (allowMcpCommands && authenticated),
+              allowCommandRestart: canAccessCommands,
               lanEnabled: lanRequested,
               lanUrls,
               requestShutdown: () => {
@@ -448,6 +456,8 @@ interface ApiContext {
   readonly tokenRequired: boolean
   readonly lanEnabled: boolean
   readonly lanUrls: readonly string[]
+  readonly allowCommandStart: boolean
+  readonly allowCommandRestart: boolean
   readonly requestShutdown: () => void
 }
 
@@ -548,6 +558,30 @@ async function handleApiRequest(req: Request, url: URL, ctx: ApiContext): Promis
     return jsonResponse(200, { workspaces })
   }
 
+  // 直接启动命令应按实际连接来源鉴权。
+  if (method === 'POST' && path === '/api/runs/command') {
+    if (!ctx.allowCommandStart) {
+      throw new RunnerError(403, 'forbidden-command', '当前连接无权直接启动命令')
+    }
+    const body = await readJsonBody(req)
+    const run = await core.runner.startCommand({
+      command: typeof body.command === 'string' ? body.command : undefined,
+      argv: Array.isArray(body.argv) ? body.argv.map((item) => String(item)) : undefined,
+      cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
+      name: typeof body.name === 'string' ? body.name : undefined,
+      env: body.env !== null && typeof body.env === 'object' && !Array.isArray(body.env)
+        ? (body.env as Record<string, string>)
+        : undefined,
+      envFile: typeof body.envFile === 'string' ? body.envFile : undefined,
+      toolVersions: body.toolVersions !== null && typeof body.toolVersions === 'object' && !Array.isArray(body.toolVersions)
+        ? (body.toolVersions as Record<string, string>)
+        : undefined,
+      waitReady: body.waitReady === true,
+      waitTimeoutSec: typeof body.waitTimeoutSec === 'number' ? body.waitTimeoutSec : undefined,
+    })
+    return jsonResponse(200, { run, overview: await core.runner.buildOverview() })
+  }
+
   // 服务运行生命周期
   if (method === 'POST' && path === '/api/runs/start') {
     const body = await readJsonBody(req)
@@ -577,7 +611,17 @@ async function handleApiRequest(req: Request, url: URL, ctx: ApiContext): Promis
 
   if (method === 'POST' && path === '/api/runs/restart') {
     const body = await readJsonBody(req)
-    const run = await core.runner.restartRun(String(body.runId ?? ''), {
+    const runId = String(body.runId ?? '')
+    if (!ctx.allowCommandRestart) {
+      const existing = await core.runner.getRun(runId)
+      if (existing === null) {
+        throw new RunnerError(404, 'run-not-found', `运行记录不存在：${runId}`)
+      }
+      if (existing.adHoc === true) {
+        throw new RunnerError(403, 'forbidden-command', '当前连接无权重启直接启动的运行实例')
+      }
+    }
+    const run = await core.runner.restartRun(runId, {
       waitReady: body.waitReady === true,
       waitTimeoutSec: typeof body.waitTimeoutSec === 'number' ? body.waitTimeoutSec : undefined,
     })
@@ -587,7 +631,10 @@ async function handleApiRequest(req: Request, url: URL, ctx: ApiContext): Promis
   if (method === 'POST' && path === '/api/runs/restart-all') {
     const body = await readJsonBody(req)
     const root = body.all === true ? undefined : requireRoot(body.root)
-    const result = await core.runner.restartAll(root, { changedOnly: body.changedOnly === true })
+    const result = await core.runner.restartAll(root, {
+      changedOnly: body.changedOnly === true,
+      excludeAdHoc: !ctx.allowCommandRestart,
+    })
     return jsonResponse(200, { ...result, overview: await core.runner.buildOverview() })
   }
 
@@ -923,6 +970,16 @@ function parsePortEnv(raw: string | undefined): number | null {
   if (raw === undefined || raw.trim().length === 0) return null
   const num = Number(raw)
   return Number.isInteger(num) && num > 0 && num <= 65535 ? num : null
+}
+
+/** 根据 TCP 对端地址识别 IPv4、IPv6 与 IPv4 映射回环。 */
+function isLoopbackPeer(address: string | undefined): boolean {
+  if (address === undefined) return false
+  const family = isIP(address)
+  if (family === 4) return address.startsWith('127.')
+  if (family !== 6 || address.includes('%')) return false
+  const host = new URL(`http://[${address}]`).hostname
+  return host === '[::1]' || /^\[::ffff:7f[0-9a-f]{2}:/.test(host)
 }
 
 function parseBoolEnv(raw: string | undefined): boolean {

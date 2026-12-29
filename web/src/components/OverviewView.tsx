@@ -25,6 +25,12 @@ interface OverviewViewProps {
   onSelectWorkspace: (root: string) => void
 }
 
+/**
+ * 展示全局活跃运行和历史记录，并提供全局及工作区批量操作。
+ *
+ * @param props 概览快照、操作状态和运行管理回调
+ * @returns 全局运行概览
+ */
 export function OverviewView({
   overview,
   now,
@@ -65,13 +71,31 @@ export function OverviewView({
     })
   }
 
-  // 按工作区分组活跃运行
+  // 只按工作区归组项目运行，直接启动单独展示。
+  const directRuns: RunSnapshot[] = []
   const runningByRoot = new Map<string, RunSnapshot[]>()
   for (const run of overview.running) {
+    if (run.adHoc) {
+      directRuns.push(run)
+      continue
+    }
     const list = runningByRoot.get(run.root) ?? []
     list.push(run)
     runningByRoot.set(run.root, list)
   }
+  const hasRunningServices = overview.running.some((run) => run.taskMode === 'service')
+  const renderRun = (run: RunSnapshot) => (
+    <RunRow
+      key={run.id}
+      run={run}
+      now={now}
+      busy={busy !== null}
+      onStop={onStop}
+      onRestart={onRestart}
+      onStartAgain={onStartAgain}
+      onOpenLogs={onOpenLogs}
+    />
+  )
 
   return (
     <div className="space-y-6">
@@ -85,18 +109,27 @@ export function OverviewView({
 
       {/* 全局批量控制条 */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-200 bg-white px-4 py-3 dark:border-zinc-800 dark:bg-zinc-900/70">
-        <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300">
-          <input
-            type="checkbox"
-            checked={changedOnly}
-            onChange={(e) => setChangedOnly(e.target.checked)}
-            className="h-3.5 w-3.5 rounded accent-indigo-600"
-          />
-          <span>批量重启时仅重启有改动的服务（并发上限 4）</span>
-        </label>
+        <div className="space-y-2 text-xs">
+          <p className="text-zinc-700 dark:text-zinc-300">
+            全局停止涵盖所有活跃运行。全局重启涵盖所有活跃的常驻服务。两者均包含直接启动。
+          </p>
+          <label className="flex cursor-pointer items-center gap-2 text-zinc-500 dark:text-zinc-400">
+            <input
+              type="checkbox"
+              checked={changedOnly}
+              disabled={busy !== null}
+              onChange={(e) => {
+                setChangedOnly(e.target.checked)
+                setConfirmKey(null)
+              }}
+              className="h-3.5 w-3.5 rounded accent-indigo-600"
+            />
+            <span>项目服务只重启有改动的项，直接启动的常驻服务照常重启</span>
+          </label>
+        </div>
         <div className="flex items-center gap-2">
           <button
-            disabled={overview.running.length === 0 || busy !== null}
+            disabled={!hasRunningServices || busy !== null}
             onClick={() => triggerConfirm('restart:all', () => onRestartAll(undefined, changedOnly))}
             className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-40 ${
               confirmKey === 'restart:all'
@@ -105,7 +138,7 @@ export function OverviewView({
             }`}
           >
             <RotateCw className="h-3.5 w-3.5" />
-            {confirmKey === 'restart:all' ? '再次点击确认全局重启' : '全部重启'}
+            {confirmKey === 'restart:all' ? '确认全局重启' : '全局重启'}
           </button>
           <button
             disabled={overview.running.length === 0 || busy !== null}
@@ -117,7 +150,7 @@ export function OverviewView({
             }`}
           >
             <Square className="h-3.5 w-3.5" />
-            {confirmKey === 'stop:all' ? '确认全部停止' : '全部停止'}
+            {confirmKey === 'stop:all' ? '确认全局停止' : '全局停止'}
           </button>
         </div>
       </div>
@@ -127,9 +160,9 @@ export function OverviewView({
         <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-500">
           正在运行（{overview.running.length}）
         </h2>
-        {runningByRoot.size === 0 ? (
+        {overview.running.length === 0 ? (
           <div className="rounded-xl border border-dashed border-zinc-200 py-12 text-center text-sm text-zinc-500 dark:border-zinc-800">
-            当前没有运行中的服务，请切换到左侧任意工作区启动项目。
+            当前没有活跃运行。可在工作区启动项目，或在终端使用 prun run 直接启动。
           </div>
         ) : (
           [...runningByRoot.entries()].map(([root, runs]) => {
@@ -167,14 +200,16 @@ export function OverviewView({
                       <FolderOpen className="h-3.5 w-3.5" />
                     </button>
                     <button
+                      disabled={busy !== null || !runs.some((run) => run.taskMode === 'service')}
                       onClick={() => triggerConfirm(`restart:${root}`, () => onRestartAll(root, changedOnly))}
-                      className="rounded-md border border-zinc-200 px-2 py-1 text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                      className="rounded-md border border-zinc-200 px-2 py-1 text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
                     >
                       {confirmKey === `restart:${root}` ? '确认重启' : '重启本组'}
                     </button>
                     <button
+                      disabled={busy !== null}
                       onClick={() => triggerConfirm(`stop:${root}`, () => onStopAll(root))}
-                      className="rounded-md border border-rose-500/30 px-2 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+                      className="rounded-md border border-rose-500/30 px-2 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-500/10 disabled:opacity-40 dark:text-rose-400"
                     >
                       {confirmKey === `stop:${root}` ? '确认停止' : '停止本组'}
                     </button>
@@ -182,23 +217,18 @@ export function OverviewView({
                 </div>
                 {open ? (
                   <div className="divide-y divide-zinc-100 dark:divide-zinc-800/70">
-                    {runs.map((run) => (
-                      <RunRow
-                        key={run.id}
-                        run={run}
-                        now={now}
-                        onStop={onStop}
-                        onRestart={onRestart}
-                        onStartAgain={onStartAgain}
-                        onOpenLogs={onOpenLogs}
-                      />
-                    ))}
+                    {runs.map(renderRun)}
                   </div>
                 ) : null}
               </div>
             )
           })
         )}
+        {directRuns.length > 0 ? (
+          <div className="divide-y divide-zinc-100 overflow-hidden rounded-xl border border-zinc-200 bg-white dark:divide-zinc-800/70 dark:border-zinc-800 dark:bg-zinc-900/70">
+            {directRuns.map(renderRun)}
+          </div>
+        ) : null}
       </section>
 
       {/* 最近结束的历史记录 */}
@@ -212,17 +242,7 @@ export function OverviewView({
           </div>
         ) : (
           <div className="divide-y divide-zinc-100 overflow-hidden rounded-xl border border-zinc-200 bg-white dark:divide-zinc-800/70 dark:border-zinc-800 dark:bg-zinc-900/70">
-            {overview.finished.map((run) => (
-              <RunRow
-                key={run.id}
-                run={run}
-                now={now}
-                onStop={onStop}
-                onRestart={onRestart}
-                onStartAgain={onStartAgain}
-                onOpenLogs={onOpenLogs}
-              />
-            ))}
+            {overview.finished.map(renderRun)}
           </div>
         )}
       </section>
@@ -258,6 +278,7 @@ function MetricCard({
 function RunRow({
   run,
   now,
+  busy,
   onStop,
   onRestart,
   onStartAgain,
@@ -265,6 +286,7 @@ function RunRow({
 }: {
   run: RunSnapshot
   now: number
+  busy: boolean
   onStop: (runId: string) => void
   onRestart: (runId: string) => void
   onStartAgain: (run: RunSnapshot) => void
@@ -272,16 +294,17 @@ function RunRow({
 }) {
   const active = run.status === 'running' || run.status === 'starting' || run.status === 'stopping'
   const elapsed = formatElapsed(((active ? now : run.endedAt) ?? now) - run.startedAt)
+  const kindLabel = run.adHoc ? '直接启动' : formatProjectKind(run.kind)
   return (
-    <div className="flex items-center gap-3 px-4 py-3 hover:bg-zinc-50/70 dark:hover:bg-zinc-800/40">
-      <div className="min-w-0 flex-1">
+    <div className="flex flex-wrap items-center gap-3 px-4 py-3 hover:bg-zinc-50/70 dark:hover:bg-zinc-800/40">
+      <div className="min-w-0 basis-full sm:flex-1">
         <div className="flex flex-wrap items-center gap-2">
           <span className="truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100">
             {run.projectName}
           </span>
           <StatusBadge status={run.status} compact />
           <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
-            {run.kind === 'java' ? 'Java' : run.kind === 'frontend' ? '前端' : run.kind}
+            {kindLabel}
           </span>
           {run.ports.length > 0 ? (
             <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono-code text-[11px] text-emerald-700 dark:text-emerald-300">
@@ -304,10 +327,23 @@ function RunRow({
             )
           })() : null}
         </div>
+        {run.adHoc ? (
+          <div className="mt-1.5 break-all font-mono-code text-xs text-zinc-700 dark:text-zinc-300">
+            $ {run.command}
+          </div>
+        ) : null}
         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-500">
-          <span>{run.rootName}</span>
-          <span>·</span>
-          <span>{run.taskLabel}</span>
+          {run.adHoc ? (
+            <span className="break-all font-mono-code" title="工作目录">
+              {run.cwd}
+            </span>
+          ) : (
+            <>
+              <span>{run.rootName}</span>
+              <span>·</span>
+              <span>{run.taskLabel}</span>
+            </>
+          )}
           <span>·</span>
           <span className="font-mono-code">{elapsed}</span>
           {run.pid ? (
@@ -328,23 +364,26 @@ function RunRow({
         {active ? (
           <>
             <button
+              disabled={busy || run.status === 'stopping'}
               onClick={() => onStop(run.id)}
-              className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-600 hover:bg-rose-500/20 dark:text-rose-400"
+              className="inline-flex items-center gap-1 rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-xs font-medium text-rose-600 hover:bg-rose-500/20 disabled:opacity-40 dark:text-rose-400"
             >
               <Square className="h-3 w-3" /> 停止
             </button>
             <button
+              disabled={busy || run.status === 'stopping'}
               onClick={() => onRestart(run.id)}
               title="重启"
-              className="rounded-md border border-zinc-200 p-1.5 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+              className="rounded-md border border-zinc-200 p-1.5 text-zinc-600 hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
             >
               <RotateCw className="h-3.5 w-3.5" />
             </button>
           </>
         ) : (
           <button
+            disabled={busy}
             onClick={() => onStartAgain(run)}
-            className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500"
+            className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
           >
             <Play className="h-3 w-3" /> 再启动
           </button>
@@ -359,4 +398,13 @@ function RunRow({
       </div>
     </div>
   )
+}
+
+function formatProjectKind(kind: string): string {
+  switch (kind) {
+    case 'java': return 'Java'
+    case 'frontend': return '前端'
+    case 'command': return '自由服务'
+    default: return kind
+  }
 }

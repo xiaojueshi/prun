@@ -92,6 +92,14 @@ export interface ProjectTask {
   strategy?: 'maven-direct'
 }
 
+export interface PersistedAdHocSpec {
+  command?: string
+  argv?: string[]
+  envFile?: string
+  toolVersions?: Record<string, string>
+  envKeys?: string[]
+}
+
 export interface RunSnapshot {
   id: string
   root: string
@@ -123,6 +131,8 @@ export interface RunSnapshot {
   leftover: boolean
   logFile: string | null
   persisted: boolean
+  adHoc?: boolean
+  launchSpec?: PersistedAdHocSpec
 }
 
 export interface ProjectDescriptor {

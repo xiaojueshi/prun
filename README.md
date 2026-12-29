@@ -38,7 +38,7 @@
   - 支持工作区级与单项目级配置 `envFile` 与自定义 `env` 键值（优先级 `运行时环境 < 工作区 envFile < 工作区 env < 单项目 envFile < 单项目 env`），敏感键默认掩码、配置文件 `0o600` 落盘；
   - 编排支持错峰并行或逐项开启 `waitReady` 按就绪顺序串联启动，前置服务失败或超时自动中止后续启动。
 - **局域网安全访问（[ADR-0005](docs/adr/0005-lan-access-and-token-auth.md)）**：显式 `--lan` 开启，动态私网白名单 + 自动生成持久化访问口令（`~/.prun/lan-token`），本机 CLI/MCP 零配置直连，局域网 Web UI 自动适配服务 IP 链接。
-- **三通道多 Agent 接入**：原生 Streamable HTTP MCP（`/mcp`）、极轻 stdio 桥接（`prun mcp`）与全量 CLI `--json`。
+- **三通道多 Agent 接入与直接启动**。支持 Streamable HTTP MCP、stdio 桥接与 CLI `--json`。可以直接托管命令启动的服务，并在全局概览查看日志、停止或重启。
 - **内置 CLI 自动更新（[ADR-0004](docs/adr/0004-cli-self-update-and-mirror-distribution.md)）**：基于 Release 静态 `manifest.json` 零 API 限流发现、多镜像源自动回退、SHA-256 强制校验与活跃服务保护。
 
 ---
@@ -275,7 +275,23 @@ prun restart --all --changed-only --json
 prun stop <project> --json
 ```
 
-### 内置 6 个标准 MCP 工具
+### 直接启动服务
+
+通过 `prun run "完整命令"` 启动临时预览服务器或开发服务。使用 `prun run [选项] -- 程序 参数` 可保留参数边界。服务出现在 Web 全局概览，标记为「直接启动」。
+
+Agent 会话、网页或面板关闭后，服务继续运行。显式停止服务或关闭 Daemon 会清理托管进程树，保留日志、历史和工作目录文件。可以从历史手动再启动。
+
+要让 Agent 通过 MCP 直接启动服务，在启动或重启 Daemon 时设置 `PRUN_ALLOW_MCP_COMMANDS=1`。局域网访问自由命令需要有效令牌。启用后，以下工具与现有项目工具一起提供。
+
+| 工具名 | 作用 |
+| --- | --- |
+| `service_list` | 列出当前运行中和近期结束的直接启动服务（含 `runId`、端口、URL、`cwd` 与启动命令） |
+| `service_start` | 直接启动服务（`command` 与 `argv` 二选一，可选 `cwd`、`name`、`env`、`envFile`、`toolVersions`、`waitReady`） |
+| `service_restart` | 重启运行中服务、重新启动已停止的历史服务，或 `all: true` 重启全部直接启动的长驻服务 |
+| `service_stop` | 停止单个或全部直接启动的服务（自动清理整棵进程树） |
+| `service_logs` | 读取运行中或历史运行日志，附带失败摘要与端口冲突占用进程信息 |
+
+### 内置项目 MCP 工具
 
 | 工具名 | 作用 |
 | --- | --- |
@@ -297,9 +313,11 @@ prun daemon status [--json]
 prun daemon restart [--lan] [--lan-no-auth] [--token <token>]
 prun daemon stop
 
-# 界面与 Agent 桥接
+# 界面、Agent 桥接与直接启动
 prun ui [--root <dir>] [--no-open] [--lan] [--token <token>]
 prun mcp [--root <dir>] [--token <token>]
+prun run "<command>" [--name <name>] [--cwd <dir>] [--wait] [--wait-timeout <sec>] [--json]
+prun run [选项] -- <程序> [参数…]
 
 # 项目与服务生命周期
 prun list [--root <dir>] [--refresh] [--json]
@@ -370,6 +388,7 @@ prun update --restart-daemon                # 升级后强制立即重启 Daemon
 | `PRUN_HOME` | 覆盖数据根目录（默认 `~/.prun`） |
 | `PRUN_HOST` / `PRUN_PORT` | 覆盖 Daemon 监听地址与端口（默认 `127.0.0.1` / `4567`） |
 | `PRUN_LAN` | 设为 `1` 开启局域网访问模式（等价 `--lan`） |
+| `PRUN_ALLOW_MCP_COMMANDS` | 启动 Daemon 时设为 `1`，开放 MCP 直接启动服务工具；局域网调用仍需有效令牌 |
 | `PRUN_LAN_NO_AUTH` | 设为 `1` 关闭局域网强制鉴权（等价 `--lan-no-auth`） |
 | `PRUN_TOKEN` | 显式指定访问令牌（保护 `/api/*`、`/events`、`/mcp`） |
 | `PRUN_UPDATE_MIRROR` | 自定义更新镜像前缀（逗号分隔，支持 `{url}` 模板） |

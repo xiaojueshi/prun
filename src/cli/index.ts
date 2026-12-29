@@ -40,6 +40,7 @@ import {
 interface ParsedArgs {
   positionals: string[]
   flags: Record<string, string | boolean>
+  commandArgv?: readonly string[]
 }
 
 /**
@@ -90,6 +91,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         return 0
       case 'ui':
         exitCode = await handleUi(parsed, client, asJson)
+        break
+      case 'run':
+        exitCode = await handleRunCommand(parsed, client, asJson)
         break
       case 'list':
         exitCode = await handleList(parsed, client, asJson)
@@ -300,6 +304,35 @@ async function handleUi(parsed: ParsedArgs, client: DaemonClient, asJson: boolea
   return 0
 }
 
+async function handleRunCommand(
+  parsed: ParsedArgs,
+  client: DaemonClient,
+  asJson: boolean,
+): Promise<number> {
+  const command = parsed.positionals[1]?.trim()
+  const argv = parsed.commandArgv
+  if (parsed.positionals.length > 2 || (argv !== undefined && (argv.length === 0 || command !== undefined))
+    || (argv === undefined && !command)) {
+    throw new Error('请使用 prun run "完整命令"，或 prun run [选项] -- 程序 参数')
+  }
+  const cwd = resolve(stringFlag(parsed.flags, 'cwd') ?? process.cwd())
+  const name = stringFlag(parsed.flags, 'name')
+  const waitReady = parsed.flags.wait === true || parsed.flags['wait-ready'] === true
+  const waitTimeoutSec = numberFlag(parsed.flags, 'wait-timeout')
+
+  const res = await client.requestJson<{ run: RunSnapshot }>('POST', '/api/runs/command', {
+    command,
+    argv,
+    cwd,
+    name,
+    waitReady,
+    waitTimeoutSec,
+  })
+  if (asJson) console.log(JSON.stringify(res, null, 2))
+  else printRunLine('已启动', res.run)
+  return 0
+}
+
 async function handleList(parsed: ParsedArgs, client: DaemonClient, asJson: boolean): Promise<number> {
   const root = resolve(stringFlag(parsed.flags, 'root') ?? process.cwd())
   const refresh = parsed.flags.refresh === true ? '&refresh=1' : ''
@@ -327,7 +360,7 @@ async function handleList(parsed: ParsedArgs, client: DaemonClient, asJson: bool
     for (const run of state.overview.running) {
       const ports = run.ports.length > 0 ? ` ports=${run.ports.join(',')}` : ''
       const url = run.url !== null ? ` ${run.url}` : ''
-      console.log(`  * ${run.projectName} [${run.status}] runId=${run.id} pid=${run.pid ?? '-'}${ports}${url}`)
+      console.log(`  * ${run.projectName}${run.adHoc ? '（直接启动）' : ''} [${run.status}] runId=${run.id} pid=${run.pid ?? '-'}${ports}${url}`)
     }
   }
   return 0
@@ -441,7 +474,7 @@ async function handleRestart(parsed: ParsedArgs, client: DaemonClient, asJson: b
 
   const waitReady = parsed.flags.wait === true || parsed.flags['wait-ready'] === true
   const waitTimeoutSec = numberFlag(parsed.flags, 'wait-timeout')
-  const runId = await resolveRunId(client, root, target)
+  const runId = await resolveRunId(client, root, target, true)
   const res = await client.requestJson<{ run: RunSnapshot }>('POST', '/api/runs/restart', {
     runId,
     waitReady,
@@ -717,7 +750,9 @@ async function resolveRunId(
         || run.projectName.toLowerCase() === lower
         || run.projectName.toLowerCase().includes(lower)),
   ) ?? all.find(
-    (run) => run.projectId.toLowerCase() === lower || run.projectName.toLowerCase() === lower,
+    (run) =>
+      run.projectId.toLowerCase() === lower
+      || run.projectName.toLowerCase() === lower,
   )
   if (byProject !== undefined) return byProject.id
 
@@ -780,10 +815,14 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
   const valueFlags = new Set([
     'root', 'task', 'home', 'host', 'port', 'token', 'lines', 'n', 'stream',
     'orchestration', 'wait-timeout', 'mirror', 'version', 'target-path', 'repo',
+    'name', 'cwd',
   ])
 
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i]!
+    if (token === '--' && positionals[0] === 'run') {
+      return { positionals, flags, commandArgv: argv.slice(i + 1) }
+    }
     if (token.startsWith('--')) {
       const eq = token.indexOf('=')
       if (eq !== -1) {
@@ -839,6 +878,9 @@ function printHelp(): void {
   ui [--root <dir>] [--no-open] [--lan] [--token <token>]
                                        复用（或自动拉起）Daemon 并在浏览器中打开内置 Web UI，不额外启动独立进程
   mcp [--root <dir>]                   启动极轻 stdio MCP 桥接（自动拉起守护进程并复用本机口令）
+  run "<command>" [--name <name>] [--cwd <dir>] [--wait]
+  run [选项] -- <程序> [参数…]
+                                       直接运行任意命令作为托管服务（无需工作区或项目扫描）
   list [--root <dir>] [--refresh]      列出工作区项目与运行中的服务
   start <project> [--task <id>] [--wait] [--orchestration <name>]
                                        启动项目服务/任务或编排

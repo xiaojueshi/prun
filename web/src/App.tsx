@@ -363,9 +363,11 @@ export function App() {
   }
 
   const handleStartAgain = async (run: RunSnapshot) => {
-    setBusy(`start:${run.projectId}`)
+    setBusy(run.adHoc ? `restart:${run.id}` : `start:${run.projectId}`)
     try {
-      const { run: next } = await api.startRun(run.root, run.projectId, run.taskId)
+      const { run: next } = run.adHoc
+        ? await api.restartRun(run.id)
+        : await api.startRun(run.root, run.projectId, run.taskId)
       setLiveRunMap((prev) => ({ ...prev, [next.id]: next }))
       setLogRunId(next.id)
       notify(`已重新启动 ${next.projectName}`, 'success')
@@ -593,7 +595,7 @@ export function App() {
             (state?.workspaces ?? []).map((ws) => {
               const active = view === 'workspace' && activeWorkspace?.root === ws.root
               const runningCount =
-                state?.overview.running.filter((r) => r.root === ws.root).length ?? 0
+                state?.overview.running.filter((r) => !r.adHoc && r.root === ws.root).length ?? 0
               return (
                 <div
                   key={ws.root}
