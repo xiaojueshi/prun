@@ -1100,6 +1100,7 @@ async function extractArchive(
     const proc = Bun.spawnSync(['tar', '-xzf', archivePath, '-C', destDir], {
       stdout: 'pipe',
       stderr: 'pipe',
+      windowsHide: true,
     })
     if (proc.exitCode !== 0) {
       throw new Error(`解压 tar.gz 失败：${proc.stderr.toString('utf8').trim() || `exit=${proc.exitCode}`}`)
@@ -1111,6 +1112,7 @@ async function extractArchive(
   const tarTry = Bun.spawnSync(['tar', '-xf', archivePath, '-C', destDir], {
     stdout: 'pipe',
     stderr: 'pipe',
+    windowsHide: true,
   })
   if (tarTry.exitCode === 0) return
 
@@ -1118,6 +1120,7 @@ async function extractArchive(
   const psTry = Bun.spawnSync(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', psCmd], {
     stdout: 'pipe',
     stderr: 'pipe',
+    windowsHide: true,
   })
   if (psTry.exitCode !== 0) {
     throw new Error(`解压 zip 失败：${psTry.stderr.toString('utf8').trim() || `exit=${psTry.exitCode}`}`)
@@ -1163,6 +1166,7 @@ async function coordinateDaemonAfterUpdate(params: {
   Bun.spawnSync([params.newBinaryPath, ...restartArgs], {
     stdout: 'pipe',
     stderr: 'pipe',
+    windowsHide: true,
   })
   return { action: 'restarted', activeRuns }
 }

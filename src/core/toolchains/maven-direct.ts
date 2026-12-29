@@ -550,6 +550,7 @@ export async function detectJavaMajorVersion(
       stdout: 'pipe',
       stderr: 'pipe',
       env: env ?? process.env,
+      windowsHide: true,
     })
     const [stdout, stderr] = await Promise.all([
       new Response(proc.stdout).text(),

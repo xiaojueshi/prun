@@ -3,7 +3,6 @@
 import type {
   AuthStatus,
   CustomRuntimeRecord,
-  DaemonMode,
   FullStateSnapshot,
   LaunchFrom,
   LogChunk,
@@ -132,14 +131,6 @@ async function request<T>(method: string, path: string, body?: unknown, skipAuth
 export const api = {
   getAuthStatus(): Promise<AuthStatus> {
     return request<AuthStatus>('GET', '/api/auth/status', undefined, true)
-  },
-
-  getMode(): Promise<{ ok: boolean; mode: DaemonMode }> {
-    return request('GET', '/api/mode')
-  },
-
-  setMode(mode: DaemonMode): Promise<{ ok: boolean; mode: DaemonMode }> {
-    return request('POST', '/api/mode', { mode })
   },
 
   getState(params: { root?: string; refresh?: boolean; auto?: boolean } = {}): Promise<FullStateSnapshot> {
@@ -344,7 +335,6 @@ export function subscribeEvents(
     'workspaces:updated',
     'orchestrations:updated',
     'tools:updated',
-    'mode:updated',
     'heartbeat',
   ]
 

@@ -1,12 +1,7 @@
 /**
  * `prun` MCP 工具定义（复用于 Streamable HTTP `/mcp` 与 stdio 桥接）。
  *
- * 按守护进程运行模式自动切换工具集：
- * - 标准模式（`standard`，6 个工作区/项目工具）：
- *   `project_runner_list` / `project_runner_start` / `project_runner_stop` /
- *   `project_runner_restart` / `project_runner_logs` / `project_runner_orchestration`
- * - 无人值守模式（`unattended`，5 个无项目直跑服务工具）：
- *   `service_list` / `service_start` / `service_stop` / `service_restart` / `service_logs`
+ * 始终注册 `project_runner_*` 工作区与项目工具，并按授权追加 `service_*` 直接启动工具。
  *
  * @module mcp/tools
  */
@@ -15,7 +10,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { resolve } from 'node:path'
 import { z } from 'zod'
 import { findProjectByQuery, type PrunCore } from '../core/index.ts'
-import type { DaemonMode, RunSnapshot } from '../core/types.ts'
+import type { RunSnapshot } from '../core/types.ts'
 import { PRUN_VERSION } from '../shared/version.ts'
 
 /** MCP 工具注册上下文。 */
@@ -23,31 +18,23 @@ export interface McpToolContext {
   readonly core: PrunCore
   /** 可选默认工作区/工作目录（例如由 `prun mcp` stdio 桥接透传的调用端 `cwd`）。 */
   readonly defaultRoot?: string
-  /** 显式指定工具集模式；省略时跟随 `core.getMode()`。 */
-  readonly mode?: DaemonMode
+  /** 当前请求是否具备运行自由命令的权限。 */
+  readonly allowCommands?: boolean
 }
 
 /**
  * 创建并注册 `prun` 工具集的 {@link McpServer} 实例。
  *
- * 无人值守模式下仅注册无项目概念的 5 个 `service_*` 工具；
- * 标准模式下注册完整的 6 个 `project_runner_*` 工具。
- *
- * @param context 工具运行上下文（核心引擎、可选默认目录与模式）
- * @returns 已注册对应模式工具的 `McpServer`
+ * @param context 核心引擎、可选默认目录与请求权限
+ * @returns 已注册工具的 `McpServer`
+ * @throws 注册工具失败时抛出错误
  */
 export function createPrunMcpServer(context: McpToolContext): McpServer {
-  const { core, defaultRoot } = context
-  const mode: DaemonMode = context.mode ?? core.getMode()
+  const { core, defaultRoot, allowCommands = false } = context
   const server = new McpServer({
     name: 'prun',
     version: PRUN_VERSION,
   })
-
-  if (mode === 'unattended') {
-    registerUnattendedTools(server, core, defaultRoot)
-    return server
-  }
 
   /** 解析工作区路径：显式 `root` > `defaultRoot` > 唯一已登记工作区；多工作区无上下文时提示列出。 */
   const resolveWorkspaceRoot = async (requested?: string): Promise<string> => {
@@ -242,11 +229,20 @@ export function createPrunMcpServer(context: McpToolContext): McpServer {
     },
     async ({ run, project, all, global: restartGlobal, changedOnly, root, waitReady, waitTimeoutSec }) => {
       if (typeof run === 'string' && run.trim().length > 0) {
-        const next = await core.runner.restartRun(run.trim(), { waitReady, waitTimeoutSec })
+        const runId = run.trim()
+        if (!allowCommands) {
+          const existing = await core.runner.getRun(runId)
+          if (existing === null) throw new Error(`运行记录不存在：${runId}`)
+          if (existing.adHoc === true) throw new Error('当前连接无权重启直接启动的运行实例')
+        }
+        const next = await core.runner.restartRun(runId, { waitReady, waitTimeoutSec })
         return textResult(formatRunSummary('已重启', next))
       }
       if (restartGlobal === true) {
-        const res = await core.runner.restartAll(undefined, { changedOnly: changedOnly === true })
+        const res = await core.runner.restartAll(undefined, {
+          changedOnly: changedOnly === true,
+          excludeAdHoc: !allowCommands,
+        })
         return textResult(formatBatchRestartResult('全局', res))
       }
       const targetRoot = await resolveWorkspaceRoot(root)
@@ -263,7 +259,10 @@ export function createPrunMcpServer(context: McpToolContext): McpServer {
         return textResult(formatRunSummary('已重启', next))
       }
       if (all === true) {
-        const res = await core.runner.restartAll(targetRoot, { changedOnly: changedOnly === true })
+        const res = await core.runner.restartAll(targetRoot, {
+          changedOnly: changedOnly === true,
+          excludeAdHoc: !allowCommands,
+        })
         return textResult(formatBatchRestartResult(`工作区 ${targetRoot}`, res))
       }
       throw new Error('请至少提供 `run`、`project`、`all: true` 或 `global: true` 之一。')
@@ -423,14 +422,12 @@ export function createPrunMcpServer(context: McpToolContext): McpServer {
     },
   )
 
+  if (allowCommands) registerCommandTools(server, core, defaultRoot)
   return server
 }
 
-/**
- * 注册无人值守模式下的 5 个无项目服务管理工具：
- * `service_list` / `service_start` / `service_stop` / `service_restart` / `service_logs`。
- */
-function registerUnattendedTools(
+/** 注册直接启动命令及管理其运行实例的工具。 */
+function registerCommandTools(
   server: McpServer,
   core: PrunCore,
   defaultCwd?: string,
@@ -451,22 +448,22 @@ function registerUnattendedTools(
     {
       title: '列出托管服务与历史运行',
       description:
-        'List all running services and recent finished runs managed by prun in unattended mode (no workspace or project discovery). Call this FIRST to inspect active services, runIds, ports, URLs, and statuses.',
+        'List active and recently finished runs launched directly through prun. Includes run IDs, ports, URLs, and statuses.',
       inputSchema: {
         includeFinished: z.boolean().optional().describe('是否附带最近已结束的历史运行记录（默认 true）'),
       },
     },
     async ({ includeFinished }) => {
       const overview = await core.runner.buildOverview()
-      const lines: string[] = [
-        `无人值守模式：当前 ${overview.running.length} 个活跃服务，${overview.finished.length} 条近期历史`,
-      ]
+      const running = overview.running.filter((run) => run.adHoc === true)
+      const finished = overview.finished.filter((run) => run.adHoc === true)
+      const lines = [`直接启动：当前 ${running.length} 个活跃服务，${finished.length} 条近期历史`]
 
-      if (overview.running.length === 0) {
+      if (running.length === 0) {
         lines.push('运行中服务：无（可调用 service_start 直接运行任意命令）')
       } else {
         lines.push('\n运行中服务：')
-        for (const run of overview.running) {
+        for (const run of running) {
           const elapsedSec = Math.max(0, Math.round((Date.now() - run.startedAt) / 1000))
           const ports = run.ports.length > 0 ? ` ports=[${run.ports.join(',')}]` : ''
           const url = run.url !== null ? ` url=${run.url}` : ''
@@ -476,9 +473,9 @@ function registerUnattendedTools(
         }
       }
 
-      if (includeFinished !== false && overview.finished.length > 0) {
+      if (includeFinished !== false && finished.length > 0) {
         lines.push('\n最近已结束：')
-        for (const run of overview.finished.slice(0, 15)) {
+        for (const run of finished.slice(0, 15)) {
           const exitPart = run.exitCode !== null ? ` exit=${run.exitCode}` : ''
           const errPart = run.errorSummary !== null ? ` error=${run.errorSummary}` : ''
           lines.push(
@@ -497,7 +494,7 @@ function registerUnattendedTools(
     {
       title: '启动自定义服务或命令',
       description:
-        'Start a local service or command directly through prun in unattended mode (no project concept; never run long-lived servers directly in bash). Supports custom command/argv, cwd, name, env, envFile, runtime versions, and waitReady.',
+        'Start a local service or command directly through prun. Supports custom command/argv, cwd, name, env, envFile, runtime versions, and waitReady.',
       inputSchema: {
         command: z
           .string()
@@ -510,10 +507,6 @@ function registerUnattendedTools(
           .describe('直接执行的命令向量（不经过 Shell，如 ["node", "server.js"]），与 command 二选一'),
         cwd: z.string().optional().describe('启动工作目录路径；省略时默认使用调用方当前工作目录'),
         name: z.string().optional().describe('服务展示名（如 "api-server"、"web"）；省略时自动从命令推导'),
-        mode: z
-          .enum(['service', 'oneshot'])
-          .optional()
-          .describe('运行模式：service（默认，长驻服务）或 oneshot（一次性命令）'),
         env: z.record(z.string(), z.string()).optional().describe('可选自定义环境变量键值对'),
         envFile: z.string().optional().describe('可选 .env 文件路径（相对 cwd 或绝对路径）'),
         toolVersions: z
@@ -524,13 +517,12 @@ function registerUnattendedTools(
         waitTimeoutSec: z.number().int().min(1).max(300).optional().describe('waitReady 最长等待秒数，默认 30'),
       },
     },
-    async ({ command, argv, cwd, name, mode, env, envFile, toolVersions, waitReady, waitTimeoutSec }) => {
+    async ({ command, argv, cwd, name, env, envFile, toolVersions, waitReady, waitTimeoutSec }) => {
       const run = await core.runner.startCommand({
         command,
         argv,
         cwd: resolveTargetCwd(cwd),
         name,
-        mode,
         env,
         envFile,
         toolVersions,
@@ -547,7 +539,7 @@ function registerUnattendedTools(
     {
       title: '停止托管服务',
       description:
-        'Stop a running service by runId or service name, or stop all currently running services (all=true). Automatically terminates the entire process tree.',
+        'Stop a directly launched service by runId or name, or stop all active directly launched services (all=true). Terminates the process tree.',
       inputSchema: {
         run: z.string().optional().describe('运行实例 ID（runId 或前缀）'),
         name: z.string().optional().describe('服务名称（支持精确或模糊匹配活跃服务）'),
@@ -556,7 +548,7 @@ function registerUnattendedTools(
     },
     async ({ run, name, all }) => {
       if (all === true) {
-        const stopped = await core.runner.stopAll(undefined)
+        const stopped = await core.runner.stopAll(undefined, { adHocOnly: true })
         return textResult(
           stopped.length === 0
             ? '当前没有运行中的服务。'
@@ -567,7 +559,7 @@ function registerUnattendedTools(
       if (query.length === 0) {
         throw new Error('请至少提供 `run`、`name` 或 `all: true` 之一。')
       }
-      const matched = await core.runner.findRunByQuery(query, { includeFinished: false })
+      const matched = await core.runner.findRunByQuery(query, { adHocOnly: true })
       if (matched === null) {
         throw new Error(`找不到运行中的服务「${query}」`)
       }
@@ -582,7 +574,7 @@ function registerUnattendedTools(
     {
       title: '重启或重新启动托管服务',
       description:
-        'Restart a running service (or re-start a previously stopped/exited historical service) by runId or service name, or restart all active services (all=true).',
+        'Restart a directly launched service by runId or name, including finished runs. Use all=true to restart all active directly launched services.',
       inputSchema: {
         run: z.string().optional().describe('运行实例 ID（runId 或前缀）'),
         name: z.string().optional().describe('服务名称（优先匹配活跃服务，否则匹配最近历史记录）'),
@@ -593,14 +585,14 @@ function registerUnattendedTools(
     },
     async ({ run, name, all, waitReady, waitTimeoutSec }) => {
       if (all === true) {
-        const res = await core.runner.restartAll(undefined, { changedOnly: false })
+        const res = await core.runner.restartAll(undefined, { adHocOnly: true })
         return textResult(formatBatchRestartResult('全部服务', res))
       }
       const query = (run ?? name ?? '').trim()
       if (query.length === 0) {
         throw new Error('请至少提供 `run`、`name` 或 `all: true` 之一。')
       }
-      const matched = await core.runner.findRunByQuery(query, { includeFinished: true })
+      const matched = await core.runner.findRunByQuery(query, { includeFinished: true, adHocOnly: true })
       if (matched === null) {
         throw new Error(`找不到匹配的服务运行记录「${query}」`)
       }
@@ -615,7 +607,7 @@ function registerUnattendedTools(
     {
       title: '查看托管服务日志',
       description:
-        'Read tail logs of a running or finished service by runId or service name, with failure summary and port conflict owner details.',
+        'Read tail logs of a directly launched run by ID or name, including finished runs, with its failure summary and port conflict owner details.',
       inputSchema: {
         run: z.string().optional().describe('运行实例 ID（runId 或前缀）'),
         name: z.string().optional().describe('服务名称（优先匹配活跃服务，否则匹配最近历史记录）'),
@@ -628,7 +620,7 @@ function registerUnattendedTools(
       if (query.length === 0) {
         throw new Error('请提供 `run` 或 `name` 参数之一。')
       }
-      const matched = await core.runner.findRunByQuery(query, { includeFinished: true })
+      const matched = await core.runner.findRunByQuery(query, { includeFinished: true, adHocOnly: true })
       if (matched === null) {
         throw new Error(`找不到匹配的服务运行记录「${query}」`)
       }

@@ -1,6 +1,5 @@
 /** 前端视图共享类型定义（与后端 Core/Daemon API 保持严格一致）。 */
 
-export type DaemonMode = 'standard' | 'unattended'
 export type ProjectRole = 'service' | 'library' | 'aggregator' | 'monorepo' | 'broken'
 export type TaskMode = 'service' | 'oneshot'
 export type RunStatus = 'idle' | 'starting' | 'running' | 'stopping' | 'stopped' | 'exited' | 'failed'
@@ -197,7 +196,6 @@ export interface AuthStatus {
   lanEnabled: boolean
   lanUrls: string[]
   version: string
-  mode?: DaemonMode
 }
 
 export interface GlobalOverview {
@@ -223,7 +221,6 @@ export interface GlobalOverview {
 
 export interface FullStateSnapshot {
   now: number
-  mode: DaemonMode
   workspaces: WorkspaceRecord[]
   workspace: {
     root: string
@@ -277,5 +274,4 @@ export type PrunEvent =
   | { type: 'workspaces:updated'; workspaces: WorkspaceRecord[] }
   | { type: 'orchestrations:updated'; root: string }
   | { type: 'tools:updated'; dir: string }
-  | { type: 'mode:updated'; mode: DaemonMode }
   | { type: 'heartbeat'; now: number }

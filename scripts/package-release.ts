@@ -104,6 +104,11 @@ async function computeSha256(filePath: string): Promise<{ sha256: string; size: 
   }
 }
 
+/** 判断目标平台是否为当前构建宿主平台（Bun AOT 不支持交叉编译）。 */
+function canUseAot(target: string): boolean {
+  return target === `${process.platform}-${process.arch}`
+}
+
 async function handleBuild(flags: Record<string, string | boolean>): Promise<void> {
   const target = String(flags.target ?? '')
   const cfg = TARGETS[target]
@@ -129,6 +134,8 @@ async function handleBuild(flags: Record<string, string | boolean>): Promise<voi
         'build',
         join(ROOT_DIR, 'src', 'index.ts'),
         '--compile',
+        // Bun 1.5 AOT 编译仅支持当前宿主平台；交叉编译目标继续保留 JIT 路径。
+        ...(canUseAot(target) ? ['--aot'] : []),
         '--minify',
         `--target=${cfg.bunTarget}`,
         '--define',

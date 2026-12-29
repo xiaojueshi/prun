@@ -22,7 +22,6 @@ import { RuntimeManager } from './runtime.ts'
 import { WorkspaceScanner } from './scanner.ts'
 import { PrunStore } from './store.ts'
 import type {
-  DaemonMode,
   ExecutableProbeResult,
   GlobalOverview,
   OrchestrationView,
@@ -45,7 +44,6 @@ export * from './types.ts'
 /** 完整工作区 + 全局快照结构（供 Web UI 初始化与刷新）。 */
 export interface FullStateSnapshot {
   readonly now: number
-  readonly mode: DaemonMode
   readonly workspaces: readonly WorkspaceRecord[]
   readonly workspace: {
     readonly root: string
@@ -67,8 +65,6 @@ export interface PrunCoreOptions {
   readonly adapter?: PlatformAdapter
   readonly stopGraceMs?: number
   readonly readyGraceMs?: number
-  /** 显式覆盖初始运行模式（省略时于启动阶段从 `~/.prun/config.json` 读取，默认 `standard`）。 */
-  readonly initialMode?: DaemonMode
 }
 
 /**
@@ -85,8 +81,6 @@ export class PrunCore {
   readonly logs: LogManager
   readonly runner: ServiceRunner
   readonly orchestrator: Orchestrator
-  private mode: DaemonMode
-  private readonly explicitInitialMode?: DaemonMode
 
   /**
    * 构造 `PrunCore` 引擎实例。
@@ -94,8 +88,6 @@ export class PrunCore {
    * @param options 路径与超时配置
    */
   constructor(options: PrunCoreOptions = {}) {
-    this.explicitInitialMode = options.initialMode
-    this.mode = options.initialMode ?? 'standard'
     this.paths = getPrunPaths(options.prunHome)
     this.adapter = options.adapter ?? createPlatformAdapter()
     this.supervisor = new ProcessSupervisor({
@@ -132,39 +124,12 @@ export class PrunCore {
   }
 
   /**
-   * 获取当前守护进程生效模式（`standard` 或 `unattended`）。
-   */
-  getMode(): DaemonMode {
-    return this.mode
-  }
-
-  /**
-   * 切换守护进程运行模式，持久化至 `config.json` 并通过事件总线广播 `mode:updated`。
-   *
-   * @param next 目标模式
-   * @returns 生效后的模式
-   */
-  async setMode(next: DaemonMode): Promise<DaemonMode> {
-    const normalized: DaemonMode = next === 'unattended' ? 'unattended' : 'standard'
-    this.mode = normalized
-    await this.store.setDaemonMode(normalized)
-    this.runner.emit({ type: 'mode:updated', mode: normalized })
-    return normalized
-  }
-
-  /**
    * 初始化数据目录并执行启动自愈，把清扫掉的崩溃残留进程记入历史记录。
    *
    * @returns 自愈报告
    */
   async initAndReconcile(): Promise<ReconcileReport> {
     await ensurePrunDirectories(this.paths)
-    if (this.explicitInitialMode !== undefined) {
-      this.mode = this.explicitInitialMode
-      await this.store.setDaemonMode(this.explicitInitialMode)
-    } else {
-      this.mode = await this.store.getDaemonMode()
-    }
     const report = await this.supervisor.reconcileOnStartup()
     if (report.reapedCount > 0) {
       await this.runner.recordStartupReconcile(report)
@@ -174,8 +139,6 @@ export class PrunCore {
 
   /**
    * 构造完整状态快照（工作区列表、当前工作区项目与编排、全局概览、工具链状态）。
-   *
-   * 无人值守模式（`unattended`）下跳过一切工作区注册表与项目目录扫描，仅返回托管服务运行态。
    *
    * @param options.root 可选目标工作区；省略时回落到首个已登记工作区
    * @param options.refresh 是否绕过扫描缓存
@@ -188,17 +151,6 @@ export class PrunCore {
     allowAuto?: boolean
   } = {}): Promise<FullStateSnapshot> {
     const overview = await this.runner.buildOverview()
-    if (this.mode === 'unattended') {
-      return {
-        now: Date.now(),
-        mode: 'unattended',
-        workspaces: [],
-        workspace: null,
-        overview,
-        toolchains: {},
-      }
-    }
-
     // 保持 GET /api/state 为纯只读操作，绝不隐式写入 workspaces.json（防止删除工作区后被刷新/竞态复活）。
     const workspaces = await this.store.listWorkspaces()
     const requestedRoot = options.root !== undefined && options.root.trim().length > 0
@@ -209,7 +161,6 @@ export class PrunCore {
     if (targetRoot === undefined) {
       return {
         now: Date.now(),
-        mode: this.mode,
         workspaces,
         workspace: null,
         overview,
@@ -242,7 +193,6 @@ export class PrunCore {
     const wsInfo = workspaces.find((w) => w.root === scan.root)
     return {
       now: Date.now(),
-      mode: this.mode,
       workspaces,
       workspace: {
         root: scan.root,

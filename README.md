@@ -25,7 +25,7 @@
 
 ## 核心特性
 
-- **单文件零依赖交付**：React + Tailwind + Vite Web UI 内嵌进二进制，通过 `bun build --compile` 编成单个可执行文件 `prun`。
+- **单文件零依赖交付**：React + Tailwind + Vite Web UI 内嵌进二进制，通过 Bun 1.5+ 的 `bun build --compile --aot` 编成单个可执行文件 `prun`（宿主机平台启用 AOT，启动更快、体积更小；跨平台交叉打包自动回退 JIT）。
 - **防幽灵进程与崩溃自愈**：
   - POSIX 独立进程组（`pgid === pid`）+ `__PRUN_RUN_ID` 追踪标记，`SIGTERM(-pgid)` → 宽限期 → `SIGKILL(-pgid)` → 逃逸子进程清扫；
   - Windows `taskkill /PID <pid> /T /F` 进程树终止 + CIM 启动时间校验 + `netstat -ano` 端口归因；
@@ -38,7 +38,7 @@
   - 支持工作区级与单项目级配置 `envFile` 与自定义 `env` 键值（优先级 `运行时环境 < 工作区 envFile < 工作区 env < 单项目 envFile < 单项目 env`），敏感键默认掩码、配置文件 `0o600` 落盘；
   - 编排支持错峰并行或逐项开启 `waitReady` 按就绪顺序串联启动，前置服务失败或超时自动中止后续启动。
 - **局域网安全访问（[ADR-0005](docs/adr/0005-lan-access-and-token-auth.md)）**：显式 `--lan` 开启，动态私网白名单 + 自动生成持久化访问口令（`~/.prun/lan-token`），本机 CLI/MCP 零配置直连，局域网 Web UI 自动适配服务 IP 链接。
-- **三通道多 Agent 接入与无人值守模式**：原生 Streamable HTTP MCP（`/mcp`）、极轻 stdio 桥接（`prun mcp`）与全量 CLI `--json`；支持一键切入 **无人值守模式（`--unattended`）**，隐藏工作区/项目概念、让 AI 直接通过无项目 `service_*` MCP 工具运行任意服务，用户可在 Web UI 随时一键重启、停止、再启动或查看实时日志。
+- **三通道多 Agent 接入与直接启动**。支持 Streamable HTTP MCP、stdio 桥接与 CLI `--json`。可以直接托管命令启动的服务，并在全局概览查看日志、停止或重启。
 - **内置 CLI 自动更新（[ADR-0004](docs/adr/0004-cli-self-update-and-mirror-distribution.md)）**：基于 Release 静态 `manifest.json` 零 API 限流发现、多镜像源自动回退、SHA-256 强制校验与活跃服务保护。
 
 ---
@@ -275,24 +275,23 @@ prun restart --all --changed-only --json
 prun stop <project> --json
 ```
 
-### 无人值守模式（无项目直跑）
+### 直接启动服务
 
-通过以下任意方式切入无人值守模式：
-- Web UI 左侧边栏顶部切换 **「标准模式 / 无人值守」**（即时生效并持久化）；
-- CLI 启动参数：`prun daemon start --unattended`、`prun ui --unattended`、`prun mcp --unattended`；
-- CLI 热切换：`prun mode unattended` / `prun mode standard`。
+通过 `prun run "完整命令"` 启动临时预览服务器或开发服务。使用 `prun run [选项] -- 程序 参数` 可保留参数边界。服务出现在 Web 全局概览，标记为「直接启动」。
 
-切入无人值守模式后，不再扫描工作区与项目目录，MCP 仅暴露 5 个无项目服务工具：
+Agent 会话、网页或面板关闭后，服务继续运行。显式停止服务或关闭 Daemon 会清理托管进程树，保留日志、历史和工作目录文件。可以从历史手动再启动。
+
+要让 Agent 通过 MCP 直接启动服务，在启动或重启 Daemon 时设置 `PRUN_ALLOW_MCP_COMMANDS=1`。局域网访问自由命令需要有效令牌。启用后，以下工具与现有项目工具一起提供。
 
 | 工具名 | 作用 |
 | --- | --- |
-| `service_list` | 列出当前运行中服务与近期历史运行（含 `runId`、端口、URL、`cwd` 与启动命令） |
-| `service_start` | 直接运行任意命令或服务（`command` / `argv`、`cwd`、`name`、`mode`、`env`、`envFile`、`toolVersions`、`waitReady`） |
-| `service_restart` | 重启运行中服务、重新启动已停止的历史服务，或 `all: true` 全部重启 |
-| `service_stop` | 停止单个或全部托管服务（自动清理整棵进程树） |
+| `service_list` | 列出当前运行中和近期结束的直接启动服务（含 `runId`、端口、URL、`cwd` 与启动命令） |
+| `service_start` | 直接启动服务（`command` 与 `argv` 二选一，可选 `cwd`、`name`、`env`、`envFile`、`toolVersions`、`waitReady`） |
+| `service_restart` | 重启运行中服务、重新启动已停止的历史服务，或 `all: true` 重启全部直接启动的长驻服务 |
+| `service_stop` | 停止单个或全部直接启动的服务（自动清理整棵进程树） |
 | `service_logs` | 读取运行中或历史运行日志，附带失败摘要与端口冲突占用进程信息 |
 
-### 标准模式内置 6 个 MCP 工具
+### 内置项目 MCP 工具
 
 | 工具名 | 作用 |
 | --- | --- |
@@ -309,16 +308,16 @@ prun stop <project> --json
 
 ```bash
 # 守护进程管理（Daemon 同时托管 Web UI 与 MCP；stop 会一并停止全部托管服务与 UI）
-prun daemon start [--foreground] [--unattended] [--lan] [--lan-no-auth] [--token <token>] [--port <port>] [--host <host>]
+prun daemon start [--foreground] [--lan] [--lan-no-auth] [--token <token>] [--port <port>] [--host <host>]
 prun daemon status [--json]
-prun daemon restart [--unattended] [--lan] [--lan-no-auth] [--token <token>]
+prun daemon restart [--lan] [--lan-no-auth] [--token <token>]
 prun daemon stop
 
-# 界面、模式与 Agent 桥接
-prun ui [--unattended] [--root <dir>] [--no-open] [--lan] [--token <token>]
-prun mcp [--unattended] [--root <dir>] [--token <token>]
-prun mode [standard|unattended] [--json]
-prun run <command> [--name <name>] [--cwd <dir>] [--oneshot] [--wait] [--wait-timeout <sec>] [--json]
+# 界面、Agent 桥接与直接启动
+prun ui [--root <dir>] [--no-open] [--lan] [--token <token>]
+prun mcp [--root <dir>] [--token <token>]
+prun run "<command>" [--name <name>] [--cwd <dir>] [--wait] [--wait-timeout <sec>] [--json]
+prun run [选项] -- <程序> [参数…]
 
 # 项目与服务生命周期
 prun list [--root <dir>] [--refresh] [--json]
@@ -336,7 +335,29 @@ prun --version
 prun --help
 ```
 
-**通用选项**：`--json`（结构化输出）、`--root <dir>`（指定工作区目录，默认当前目录）、`--home <dir>`（覆盖数据目录）、`--host <host>`、`--port <port>`、`--token <token>`。
+**通用选项**：`--json`（结构化输出）、`--root <dir>`（指定工作区目录，默认当前目录）、`--home <dir>`（覆盖数据目录）、`--host <host>`、`--port <port>`、`--token <token>`、`--lan`、`--lan-no-auth`。
+
+### 子命令说明
+
+| 命令 | 作用与常用参数 |
+| --- | --- |
+| `prun daemon start` | 启动全局单实例 Daemon（`-f` / `--foreground` 前台运行；`--lan` 开启局域网；`--lan-no-auth` 关闭局域网鉴权；`--token <token>` 指定口令；`--host` / `--port` 覆盖监听地址） |
+| `prun daemon status` | 查看 Daemon 运行状态、监听地址、RSS、局域网链接与口令 |
+| `prun daemon restart` | 优雅停止后重新拉起 Daemon（支持 `--lan` / `--lan-no-auth` / `--token`） |
+| `prun daemon stop` | 优雅停止 Daemon，并一并停止全部托管服务、Web UI、REST API、SSE 与 `/mcp` |
+| `prun ui` | 复用或自动拉起 Daemon 并在浏览器打开 Web UI（`--root <dir>` 登记工作区；`--no-open` 不打开浏览器） |
+| `prun mcp` | 启动极轻 stdio MCP 桥接（自动拉起 Daemon 并复用本机口令）；`--root <dir>` 设默认工作区 |
+| `prun list` | 列出当前工作区项目与运行中的服务（`--refresh` 强制重新扫描） |
+| `prun start` | 启动项目服务或任务，支持 `--task <id>`、`--wait` / `--wait-ready`、`--wait-timeout <sec>`；`--orchestration <name\|id>` 启动编排 |
+| `prun stop` | 停止指定 `runId` / 项目，或 `--all` / `--global` 停止当前工作区 / 全局服务；`--orchestration <name\|id>` 按编排停止 |
+| `prun restart` | 重启指定服务、工作区全部服务（`--all` / `--global`），或批量重启（`--changed-only` / `--changedOnly` 仅重启改动项） |
+| `prun logs` | 查看日志，`-n` / `--lines <lines>` 指定行数，`-f` / `--follow` 实时跟踪，`--stream all\|stdout\|stderr` 过滤输出流 |
+| `prun doctor` | 在线或离线体检：Daemon、账本、平台进程组/端口工具、`mise` 与残留孤儿进程 |
+| `prun cleanup` | 清扫孤儿进程；`--dry-run` / `--dryRun` 仅预览，`--all` 先停止 Daemon 再全量清理 |
+| `prun update` | 检查并自更新：`--check` 仅检查，`--version <tag>` / 位置参数指定版本，`--mirror <url>`、`--direct`、`--force`、`--restart-daemon`、`--target-path <path>`、`--repo <owner/repo>` |
+| `prun --version` / `prun --help` | 输出版本号 / 完整命令帮助（`-v` / `-h` 为短别名） |
+
+> 说明：命令解析器同时接受部分 camelCase 别名（如 `--wait-ready`、`--changedOnly`、`--dryRun`）；`prun update` 的 `--target-path` 与 `--repo` 用于指定替换目标路径与更新源仓库（通常只需默认值）。
 
 ---
 
@@ -367,7 +388,7 @@ prun update --restart-daemon                # 升级后强制立即重启 Daemon
 | `PRUN_HOME` | 覆盖数据根目录（默认 `~/.prun`） |
 | `PRUN_HOST` / `PRUN_PORT` | 覆盖 Daemon 监听地址与端口（默认 `127.0.0.1` / `4567`） |
 | `PRUN_LAN` | 设为 `1` 开启局域网访问模式（等价 `--lan`） |
-| `PRUN_UNATTENDED` / `PRUN_MODE` | 设为 `1` 或 `unattended` 以无人值守模式启动守护进程（等价 `--unattended`） |
+| `PRUN_ALLOW_MCP_COMMANDS` | 启动 Daemon 时设为 `1`，开放 MCP 直接启动服务工具；局域网调用仍需有效令牌 |
 | `PRUN_LAN_NO_AUTH` | 设为 `1` 关闭局域网强制鉴权（等价 `--lan-no-auth`） |
 | `PRUN_TOKEN` | 显式指定访问令牌（保护 `/api/*`、`/events`、`/mcp`） |
 | `PRUN_UPDATE_MIRROR` | 自定义更新镜像前缀（逗号分隔，支持 `{url}` 模板） |
@@ -408,7 +429,7 @@ prun update --restart-daemon                # 升级后强制立即重启 Daemon
 bun install
 bun install --cwd web
 
-# 构建 Web UI、内嵌静态产物并编译单文件二进制 dist/prun
+# 构建 Web UI、内嵌静态产物并编译单文件二进制 dist/prun（需 Bun 1.5+，本机平台自动启用 --aot）
 bun run build
 
 # 前后端类型检查（依赖已生成的 src/generated/ui-assets.ts）

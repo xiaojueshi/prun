@@ -850,6 +850,7 @@ export class RuntimeManager {
         stdout: 'pipe',
         stderr: 'pipe',
         env,
+        windowsHide: true,
       })
       const timer = setTimeout(() => {
         try {

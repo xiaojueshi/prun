@@ -9,9 +9,6 @@
 
 import type { PortOwnerInfo } from '../supervisor/platform.ts'
 
-/** 守护进程运行模式：`standard`（工作区/项目模式）或 `unattended`（无人值守模式，无项目概念）。 */
-export type DaemonMode = 'standard' | 'unattended'
-
 /** 无项目自由命令运行快照中可安全落盘的启动元数据（不包含敏感环境变量明文）。 */
 export interface PersistedAdHocSpec {
   /** 原始 Shell 命令字符串（若以命令字符串启动）。 */
@@ -344,7 +341,7 @@ export interface RunSnapshot {
   readonly leftover: boolean
   readonly logFile: string | null
   readonly persisted: boolean
-  /** 是否为无项目自由命令启动的运行实例（无人值守模式 / `startCommand`）。 */
+  /** 是否为直接启动命令产生的运行实例。 */
   readonly adHoc?: boolean
   /** 无项目运行的可安全落盘启动规格（供停止后重启或再启动复用）。 */
   readonly launchSpec?: PersistedAdHocSpec
@@ -424,5 +421,4 @@ export type PrunEvent =
   | { readonly type: 'workspaces:updated'; readonly workspaces: readonly WorkspaceRecord[] }
   | { readonly type: 'orchestrations:updated'; readonly root: string }
   | { readonly type: 'tools:updated'; readonly dir: string }
-  | { readonly type: 'mode:updated'; readonly mode: DaemonMode }
   | { readonly type: 'heartbeat'; readonly now: number }

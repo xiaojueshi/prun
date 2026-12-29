@@ -1,5 +1,4 @@
 import {
-  Bot,
   Check,
   Copy,
   Eye,
@@ -22,16 +21,8 @@ import {
   Wrench,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { CommandPalette } from './components/CommandPalette'
-import { DirectoryPickerModal } from './components/DirectoryPickerModal'
-import { LogDrawer } from './components/LogDrawer'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { OverviewView } from './components/OverviewView'
-import { ProjectSettingsModal } from './components/ProjectSettingsModal'
-import { ToolsView } from './components/ToolsView'
-import { UnattendedView } from './components/UnattendedView'
-import { WorkspaceSettingsModal } from './components/WorkspaceSettingsModal'
-import { WorkspaceView } from './components/WorkspaceView'
 import {
   api,
   bootstrapAuthTokenFromUrl,
@@ -40,7 +31,24 @@ import {
   setStoredAuthToken,
   subscribeEvents,
 } from './lib/api'
-import type { AuthStatus, DaemonMode, FullStateSnapshot, LogChunk, ProjectDescriptor, PrunEvent, RunSnapshot } from './types'
+import type { AuthStatus, FullStateSnapshot, LogChunk, ProjectDescriptor, PrunEvent, RunSnapshot } from './types'
+
+// 非首屏组件按需加载：仅在打开日志抽屉、设置弹窗或切换到对应视图时下载并执行对应 chunk。
+const LogDrawer = lazy(() => import('./components/LogDrawer').then((m) => ({ default: m.LogDrawer })))
+const CommandPalette = lazy(() => import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })))
+const ProjectSettingsModal = lazy(() =>
+  import('./components/ProjectSettingsModal').then((m) => ({ default: m.ProjectSettingsModal })),
+)
+const WorkspaceSettingsModal = lazy(() =>
+  import('./components/WorkspaceSettingsModal').then((m) => ({ default: m.WorkspaceSettingsModal })),
+)
+const DirectoryPickerModal = lazy(() =>
+  import('./components/DirectoryPickerModal').then((m) => ({ default: m.DirectoryPickerModal })),
+)
+const ToolsView = lazy(() => import('./components/ToolsView').then((m) => ({ default: m.ToolsView })))
+const WorkspaceView = lazy(() =>
+  import('./components/WorkspaceView').then((m) => ({ default: m.WorkspaceView })),
+)
 
 type ActiveView = 'overview' | 'workspace' | 'tools'
 
@@ -154,9 +162,7 @@ export function App() {
         setAuthLocked(false)
         setTokenError(null)
         setState(next)
-        if (next.mode === 'unattended') {
-          setView((cur) => (cur === 'workspace' ? 'overview' : cur))
-        } else if (!selectedRootRef.current && next.workspace?.root) {
+        if (!selectedRootRef.current && next.workspace?.root) {
           setSelectedRoot(next.workspace.root)
         }
       } catch (err) {
@@ -207,13 +213,6 @@ export function App() {
         }
         if (event.type === 'run:updated') {
           setLiveRunMap((prev) => ({ ...prev, [event.run.id]: event.run }))
-          scheduleRefresh()
-          return
-        }
-        if (event.type === 'mode:updated') {
-          if (event.mode === 'unattended') {
-            setView((cur) => (cur === 'workspace' ? 'overview' : cur))
-          }
           scheduleRefresh()
           return
         }
@@ -364,7 +363,7 @@ export function App() {
   }
 
   const handleStartAgain = async (run: RunSnapshot) => {
-    setBusy(`start:${run.projectId}`)
+    setBusy(run.adHoc ? `restart:${run.id}` : `start:${run.projectId}`)
     try {
       const { run: next } = run.adHoc
         ? await api.restartRun(run.id)
@@ -373,27 +372,6 @@ export function App() {
       setLogRunId(next.id)
       notify(`已重新启动 ${next.projectName}`, 'success')
       await fetchState()
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), 'error')
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  const handleSwitchMode = async (nextMode: DaemonMode) => {
-    const currentMode: DaemonMode = state?.mode ?? authStatus?.mode ?? 'standard'
-    if (nextMode === currentMode) return
-    setBusy('mode')
-    try {
-      await api.setMode(nextMode)
-      if (nextMode === 'unattended') {
-        syncUrlRoot(undefined)
-        setView((cur) => (cur === 'workspace' ? 'overview' : cur))
-        notify('已切入无人值守模式（隐藏工作区/项目，MCP 仅暴露无项目服务工具）', 'success')
-      } else {
-        notify('已切回标准工作区模式', 'success')
-      }
-      await fetchState({ refresh: nextMode === 'standard' })
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error')
     } finally {
@@ -434,9 +412,7 @@ export function App() {
     }
   }
 
-  const daemonMode: DaemonMode = state?.mode ?? authStatus?.mode ?? 'standard'
-  const isUnattended = daemonMode === 'unattended'
-  const activeWorkspace = isUnattended ? null : (state?.workspace ?? null)
+  const activeWorkspace = state?.workspace ?? null
 
   if (authLocked) {
     return (
@@ -554,39 +530,8 @@ export function App() {
           </div>
         </div>
 
-        {/* 运行模式切换（标准工作区模式 / 无人值守无项目模式） */}
-        <div className="px-3 pt-3">
-          <div className="grid grid-cols-2 rounded-lg border border-zinc-200 bg-zinc-100/80 p-0.5 text-[11px] dark:border-zinc-800 dark:bg-zinc-950">
-            <button
-              type="button"
-              disabled={busy === 'mode'}
-              onClick={() => void handleSwitchMode('standard')}
-              className={`rounded-md px-2 py-1 font-medium transition ${
-                !isUnattended
-                  ? 'bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100'
-                  : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200'
-              }`}
-            >
-              标准模式
-            </button>
-            <button
-              type="button"
-              disabled={busy === 'mode'}
-              onClick={() => void handleSwitchMode('unattended')}
-              className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 font-medium transition ${
-                isUnattended
-                  ? 'bg-indigo-600 text-white shadow-xs'
-                  : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200'
-              }`}
-            >
-              <Bot className="h-3 w-3" />
-              无人值守
-            </button>
-          </div>
-        </div>
-
         {/* 快捷 Cmd+K 入口 */}
-        <div className="px-3 pt-2.5">
+        <div className="px-3 pt-3">
           <button
             onClick={() => {
               setSidebarOpen(false)
@@ -605,13 +550,13 @@ export function App() {
         {/* 主导航 */}
         <nav className="mt-3 space-y-0.5 px-2.5 text-xs">
           <SidebarNavButton
-            active={view === 'overview' || (isUnattended && view === 'workspace')}
+            active={view === 'overview'}
             onClick={() => {
               setView('overview')
               setSidebarOpen(false)
             }}
-            icon={isUnattended ? <Bot className="h-4 w-4" /> : <LayoutGrid className="h-4 w-4" />}
-            label={isUnattended ? '无人值守控制台' : '全局概览'}
+            icon={<LayoutGrid className="h-4 w-4" />}
+            label="全局概览"
             badge={state?.overview.totals.running || undefined}
           />
           <SidebarNavButton
@@ -626,110 +571,94 @@ export function App() {
           />
         </nav>
 
-        {/* 工作区列表（仅标准模式展示；无人值守模式隐藏工作区/项目概念） */}
-        {isUnattended ? (
-          <div className="mt-5 flex-1 px-3">
-            <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/6 p-3 text-xs text-indigo-800 dark:border-indigo-500/20 dark:bg-indigo-500/10 dark:text-indigo-200">
-              <div className="flex items-center gap-1.5 font-semibold">
-                <Bot className="h-3.5 w-3.5" />
-                无人值守模式已启用
-              </div>
-              <p className="mt-1.5 text-[11px] leading-relaxed text-indigo-700/80 dark:text-indigo-300/80">
-                无工作区与项目概念，AI 通过 MCP 的 <code className="font-mono-code">service_*</code> 工具直接运行服务，你可以在右侧面板随时接管重启、停止或查看日志。
-              </p>
-            </div>
-          </div>
-        ) : (
-          <>
-            <div className="mt-5 flex items-center justify-between px-4 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              <span>工作区（{state?.workspaces.length ?? 0}）</span>
-              <button
-                onClick={() => setAddingWs(true)}
-                title="添加工作区目录"
-                className="rounded p-0.5 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-              >
-                <Plus className="h-3.5 w-3.5" />
-              </button>
-            </div>
+        {/* 工作区列表 */}
+        <div className="mt-5 flex items-center justify-between px-4 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+          <span>工作区（{state?.workspaces.length ?? 0}）</span>
+          <button
+            onClick={() => setAddingWs(true)}
+            title="添加工作区目录"
+            className="rounded p-0.5 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
+        </div>
 
-            <div className="mt-1.5 flex-1 space-y-0.5 overflow-y-auto px-2.5 pb-4">
-              {(state?.workspaces ?? []).length === 0 ? (
-                <button
-                  onClick={() => setAddingWs(true)}
-                  className="mt-2 w-full rounded-lg border border-dashed border-zinc-200 px-3 py-3 text-center text-xs text-zinc-500 hover:border-indigo-400 hover:text-indigo-500 dark:border-zinc-800"
+        <div className="mt-1.5 flex-1 space-y-0.5 overflow-y-auto px-2.5 pb-4">
+          {(state?.workspaces ?? []).length === 0 ? (
+            <button
+              onClick={() => setAddingWs(true)}
+              className="mt-2 w-full rounded-lg border border-dashed border-zinc-200 px-3 py-3 text-center text-xs text-zinc-500 hover:border-indigo-400 hover:text-indigo-500 dark:border-zinc-800"
+            >
+              + 添加本地代码目录
+            </button>
+          ) : (
+            (state?.workspaces ?? []).map((ws) => {
+              const active = view === 'workspace' && activeWorkspace?.root === ws.root
+              const runningCount =
+                state?.overview.running.filter((r) => !r.adHoc && r.root === ws.root).length ?? 0
+              return (
+                <div
+                  key={ws.root}
+                  className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition ${
+                    active
+                      ? 'bg-indigo-500/12 font-medium text-indigo-700 dark:text-indigo-300'
+                      : 'text-zinc-700 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800/70'
+                  }`}
                 >
-                  + 添加本地代码目录
-                </button>
-              ) : (
-                (state?.workspaces ?? []).map((ws) => {
-                  const active = view === 'workspace' && activeWorkspace?.root === ws.root
-                  const runningCount =
-                    state?.overview.running.filter((r) => r.root === ws.root).length ?? 0
-                  return (
-                    <div
-                      key={ws.root}
-                      className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition ${
-                        active
-                          ? 'bg-indigo-500/12 font-medium text-indigo-700 dark:text-indigo-300'
-                          : 'text-zinc-700 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800/70'
-                      }`}
-                    >
-                      <button
-                        onClick={() => {
-                          selectWorkspaceRoot(ws.root)
-                          setView('workspace')
-                          setSidebarOpen(false)
-                        }}
-                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
-                        title={ws.root}
-                      >
-                        <Folder className="h-3.5 w-3.5 shrink-0 opacity-75" />
-                        <span className="truncate">{ws.name}</span>
-                      </button>
-                      {runningCount > 0 ? (
-                        <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 font-mono-code text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                          {runningCount}
-                        </span>
-                      ) : null}
-                      <button
-                        onClick={() =>
-                          void api
-                            .updateWorkspace(ws.root, { pinned: !ws.pinned })
-                            .then(() => fetchState())
+                  <button
+                    onClick={() => {
+                      selectWorkspaceRoot(ws.root)
+                      setView('workspace')
+                      setSidebarOpen(false)
+                    }}
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                    title={ws.root}
+                  >
+                    <Folder className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                    <span className="truncate">{ws.name}</span>
+                  </button>
+                  {runningCount > 0 ? (
+                    <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 font-mono-code text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                      {runningCount}
+                    </span>
+                  ) : null}
+                  <button
+                    onClick={() =>
+                      void api
+                        .updateWorkspace(ws.root, { pinned: !ws.pinned })
+                        .then(() => fetchState())
+                    }
+                    title={ws.pinned ? '取消置顶' : '置顶工作区'}
+                    className={`rounded p-0.5 ${
+                      ws.pinned
+                        ? 'text-indigo-500'
+                        : 'opacity-0 text-zinc-400 hover:text-zinc-700 group-hover:opacity-100 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    <Pin className="h-3 w-3" />
+                  </button>
+                  <button
+                    onClick={() =>
+                      void api.removeWorkspace(ws.root).then((res) => {
+                        const nextRoot = selectedRootRef.current === ws.root
+                          ? res.workspaces[0]?.root
+                          : selectedRootRef.current
+                        if (selectedRootRef.current === ws.root) {
+                          selectWorkspaceRoot(nextRoot)
                         }
-                        title={ws.pinned ? '取消置顶' : '置顶工作区'}
-                        className={`rounded p-0.5 ${
-                          ws.pinned
-                            ? 'text-indigo-500'
-                            : 'opacity-0 text-zinc-400 hover:text-zinc-700 group-hover:opacity-100 dark:hover:text-zinc-200'
-                        }`}
-                      >
-                        <Pin className="h-3 w-3" />
-                      </button>
-                      <button
-                        onClick={() =>
-                          void api.removeWorkspace(ws.root).then((res) => {
-                            const nextRoot = selectedRootRef.current === ws.root
-                              ? res.workspaces[0]?.root
-                              : selectedRootRef.current
-                            if (selectedRootRef.current === ws.root) {
-                              selectWorkspaceRoot(nextRoot)
-                            }
-                            void fetchState({ root: nextRoot })
-                          })
-                        }
-                        title="从列表移除"
-                        className="rounded p-0.5 opacity-0 text-zinc-400 hover:text-rose-500 group-hover:opacity-100"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    </div>
-                  )
-                })
-              )}
-            </div>
-          </>
-        )}
+                        void fetchState({ root: nextRoot })
+                      })
+                    }
+                    title="从列表移除"
+                    className="rounded p-0.5 opacity-0 text-zinc-400 hover:text-rose-500 group-hover:opacity-100"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              )
+            })
+          )}
+        </div>
 
         {/* 底部版本、局域网访问与安全状态区 */}
         {authStatus ? (
@@ -789,19 +718,13 @@ export function App() {
             </button>
             <div className="min-w-0 flex-1">
               <h1 className="truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                {view === 'tools'
-                  ? '运行环境管理'
-                  : isUnattended
-                    ? '无人值守控制台'
-                    : view === 'overview'
-                      ? '全局运行概览'
-                      : activeWorkspace?.name ?? '工作区'}
+                {view === 'overview'
+                  ? '全局运行概览'
+                  : view === 'tools'
+                    ? '运行环境管理'
+                    : activeWorkspace?.name ?? '工作区'}
               </h1>
-              {isUnattended && view !== 'tools' ? (
-                <p className="truncate text-[11px] text-zinc-500">
-                  AI 通过 MCP 无项目直跑服务 · 随时一键重启、停止与查看实时日志
-                </p>
-              ) : view === 'workspace' && activeWorkspace ? (
+              {view === 'workspace' && activeWorkspace ? (
                 <p
                   className="truncate font-mono-code text-[11px] text-zinc-500"
                   title={activeWorkspace.root}
@@ -855,28 +778,6 @@ export function App() {
             <div className="py-20 text-center text-sm text-zinc-500">正在连接 prun 守护进程…</div>
           ) : state === null ? (
             <div className="py-20 text-center text-sm text-rose-500">无法连接 prun Daemon</div>
-          ) : view === 'tools' ? (
-            <ToolsView
-              workspaceRoot={activeWorkspace?.root ?? state.workspaces[0]?.root ?? null}
-              projects={activeWorkspace?.projects ?? []}
-              initialDir={toolsDir}
-              onNotify={notify}
-              onChanged={() => void fetchState({ refresh: true })}
-            />
-          ) : isUnattended ? (
-            <UnattendedView
-              overview={state.overview}
-              now={now}
-              busy={busy}
-              tokenRequired={authStatus?.tokenRequired === true}
-              onStop={(id) => void handleStopRun(id)}
-              onRestart={(id) => void handleRestartRun(id)}
-              onStartAgain={(run) => void handleStartAgain(run)}
-              onStopAll={() => void handleStopAll(undefined)}
-              onRestartAll={() => void handleRestartAll(undefined, false)}
-              onOpenLogs={(id) => setLogRunId(id)}
-              onNotify={notify}
-            />
           ) : view === 'overview' ? (
             <OverviewView
               overview={state.overview}
@@ -893,7 +794,18 @@ export function App() {
                 setView('workspace')
               }}
             />
+          ) : view === 'tools' ? (
+            <Suspense fallback={<div className="py-20 text-center text-sm text-zinc-500">正在加载…</div>}>
+              <ToolsView
+                workspaceRoot={activeWorkspace?.root ?? state.workspaces[0]?.root ?? null}
+                projects={activeWorkspace?.projects ?? []}
+                initialDir={toolsDir}
+                onNotify={notify}
+                onChanged={() => void fetchState({ refresh: true })}
+              />
+            </Suspense>
           ) : activeWorkspace ? (
+            <Suspense fallback={<div className="py-20 text-center text-sm text-zinc-500">正在加载…</div>}>
             <WorkspaceView
               workspace={activeWorkspace}
               now={now}
@@ -946,6 +858,7 @@ export function App() {
                   .finally(() => setBusy(null))
               }}
             />
+            </Suspense>
           ) : (
             <div className="py-20 text-center text-sm text-zinc-500">
               尚未添加工作区，请点击左侧「+」添加本地代码目录。
@@ -955,30 +868,33 @@ export function App() {
 
         {/* 可伸缩专业日志抽屉 */}
         {logRunId !== null ? (
-          <LogDrawer
-            runId={logRunId}
-            liveChunks={liveLogMap[logRunId]}
-            liveRun={liveRunMap[logRunId] ?? null}
-            now={now}
-            onSelectRun={(nextId) => setLogRunId(nextId)}
-            onClose={() => setLogRunId(null)}
-            onStop={(id) => void handleStopRun(id)}
-            onRestart={(id) => void handleRestartRun(id)}
-            onStartAgain={(run) => void handleStartAgain(run)}
-            onClearLocalChunks={(id) =>
-              setLiveLogMap((prev) => {
-                const next = { ...prev }
-                delete next[id]
-                return next
-              })
-            }
-          />
+          <Suspense fallback={null}>
+            <LogDrawer
+              runId={logRunId}
+              liveChunks={liveLogMap[logRunId]}
+              liveRun={liveRunMap[logRunId] ?? null}
+              now={now}
+              onSelectRun={(nextId) => setLogRunId(nextId)}
+              onClose={() => setLogRunId(null)}
+              onStop={(id) => void handleStopRun(id)}
+              onRestart={(id) => void handleRestartRun(id)}
+              onStartAgain={(run) => void handleStartAgain(run)}
+              onClearLocalChunks={(id) =>
+                setLiveLogMap((prev) => {
+                  const next = { ...prev }
+                  delete next[id]
+                  return next
+                })
+              }
+            />
+          </Suspense>
         ) : null}
       </div>
 
       {/* 项目启动设置弹窗 */}
       {settingsProject !== null && activeWorkspace !== null ? (
-        <ProjectSettingsModal
+        <Suspense fallback={null}>
+          <ProjectSettingsModal
           project={settingsProject}
           saving={busy === `settings:${settingsProject.id}`}
           onClose={() => setSettingsProject(null)}
@@ -996,12 +912,14 @@ export function App() {
               setBusy(null)
             }
           }}
-        />
+          />
+        </Suspense>
       ) : null}
 
       {/* 工作区批量设置弹窗 */}
       {workspaceSettingsOpen && activeWorkspace !== null ? (
-        <WorkspaceSettingsModal
+        <Suspense fallback={null}>
+          <WorkspaceSettingsModal
           workspace={activeWorkspace}
           saving={busy === `ws-settings:${activeWorkspace.root}`}
           onClose={() => setWorkspaceSettingsOpen(false)}
@@ -1031,36 +949,41 @@ export function App() {
               setBusy(null)
             }
           }}
-        />
+          />
+        </Suspense>
       ) : null}
 
       {/* 逐层点选本地目录弹窗 */}
-      <DirectoryPickerModal
-        open={addingWs}
-        initialPath={activeWorkspace?.root}
-        existingRoots={(state?.workspaces ?? []).map((w) => w.root)}
-        busy={busy === 'add-ws'}
-        onClose={() => setAddingWs(false)}
-        onSelect={handleSelectWorkspacePath}
-      />
+      {addingWs ? (
+        <Suspense fallback={null}>
+          <DirectoryPickerModal
+            open={addingWs}
+            initialPath={activeWorkspace?.root}
+            existingRoots={(state?.workspaces ?? []).map((w) => w.root)}
+            busy={busy === 'add-ws'}
+            onClose={() => setAddingWs(false)}
+            onSelect={handleSelectWorkspacePath}
+          />
+        </Suspense>
+      ) : null}
 
       {/* Cmd+K 快捷命令面板 */}
-      <CommandPalette
-        open={paletteOpen}
-        state={state}
-        unattended={isUnattended}
-        onClose={() => setPaletteOpen(false)}
-        onNavigate={(nextView, root) => {
-          if (root) selectWorkspaceRoot(root)
-          setView(nextView)
-        }}
-        onStartProject={(root, p) => void handleStartProject(root, p)}
-        onStopRun={(id) => void handleStopRun(id)}
-        onRestartRun={(id) => void handleRestartRun(id)}
-        onStartAgain={(run) => void handleStartAgain(run)}
-        onToggleMode={() => void handleSwitchMode(isUnattended ? 'standard' : 'unattended')}
-        onOpenLogs={(id) => setLogRunId(id)}
-      />
+      {paletteOpen ? (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={paletteOpen}
+            state={state}
+            onClose={() => setPaletteOpen(false)}
+            onNavigate={(nextView, root) => {
+              if (root) selectWorkspaceRoot(root)
+              setView(nextView)
+            }}
+            onStartProject={(root, p) => void handleStartProject(root, p)}
+            onStopRun={(id) => void handleStopRun(id)}
+            onOpenLogs={(id) => setLogRunId(id)}
+          />
+        </Suspense>
+      ) : null}
     </div>
   )
 }

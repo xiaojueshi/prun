@@ -2,7 +2,7 @@
  * `prun` 版本号与官方发布仓库元信息。
  *
  * 版本号默认取自 `package.json`，在 GitHub Actions 打包阶段也可通过
- * `bun build --compile --define __PRUN_BUILD_VERSION__='"x.y.z"'` 精确注入。
+ * `bun build --compile --define __PRUN_BUILD_VERSION__='"x.y.z"'`（本机平台会自动附加 `--aot`）精确注入。
  *
  * @module shared/version
  */

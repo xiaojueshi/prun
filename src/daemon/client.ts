@@ -25,8 +25,6 @@ export interface DaemonClientOptions {
   readonly lan?: boolean
   /** 自动拉起局域网 Daemon 时是否关闭强制 Token 鉴权。 */
   readonly lanNoAuth?: boolean
-  /** 自动拉起 Daemon 时是否启用无人值守模式。 */
-  readonly unattended?: boolean
   /** 开发模式下（非单文件编译二进制）用于自拉起守护进程的入口脚本路径。 */
   readonly entryScript?: string
 }
@@ -59,7 +57,6 @@ export async function readDaemonMeta(prunHome?: string): Promise<DaemonRuntimeMe
         lanUrls: Array.isArray(parsed.lanUrls)
           ? parsed.lanUrls.filter((u): u is string => typeof u === 'string')
           : [],
-        mode: parsed.mode === 'unattended' ? 'unattended' : 'standard',
       }
     }
     return null
@@ -79,7 +76,6 @@ export class DaemonClient {
   private cachedLanToken = ''
   private readonly lan: boolean
   private readonly lanNoAuth: boolean
-  private readonly unattended: boolean
   private readonly entryScript?: string
 
   /**
@@ -94,10 +90,6 @@ export class DaemonClient {
     this.explicitToken = (options.token ?? process.env.PRUN_TOKEN ?? '').trim()
     this.lan = options.lan === true || process.env.PRUN_LAN === '1' || process.env.PRUN_LAN === 'true'
     this.lanNoAuth = options.lanNoAuth === true || process.env.PRUN_LAN_NO_AUTH === '1'
-    this.unattended = options.unattended === true
-      || process.env.PRUN_UNATTENDED === '1'
-      || process.env.PRUN_UNATTENDED === 'true'
-      || process.env.PRUN_MODE === 'unattended'
     this.entryScript = options.entryScript
   }
 
@@ -272,7 +264,6 @@ export class DaemonClient {
     if (this.port !== undefined) daemonArgs.push('--port', String(this.port))
     if (this.lan) daemonArgs.push('--lan')
     if (this.lanNoAuth) daemonArgs.push('--lan-no-auth')
-    if (this.unattended) daemonArgs.push('--unattended')
 
     const isCompiledBinary = isCompiledPrunBinary()
     const [exe, argv] = isCompiledBinary
@@ -285,7 +276,6 @@ export class DaemonClient {
       ...(this.explicitToken.length > 0 ? { PRUN_TOKEN: this.explicitToken } : {}),
       ...(this.lan ? { PRUN_LAN: '1' } : {}),
       ...(this.lanNoAuth ? { PRUN_LAN_NO_AUTH: '1' } : {}),
-      ...(this.unattended ? { PRUN_UNATTENDED: '1' } : {}),
     }
 
     const child = spawn(exe, argv, {
@@ -299,7 +289,7 @@ export class DaemonClient {
 }
 
 /**
- * 判断当前进程是否是经 `bun build --compile` 打包的单文件可执行二进制。
+ * 判断当前进程是否是经 `bun build --compile`（AOT 或 JIT 模式）打包的单文件可执行二进制。
  * 编译产物下 `process.argv[1]` 通常是 `/$bunfs/...` 或指向自身而非 `.ts`/`.js` 源码脚本。
  */
 export function isCompiledPrunBinary(): boolean {

@@ -1,13 +1,4 @@
-/**
- * 无人值守模式（Unattended Mode）集成测试：
- * - 模式持久化（config.json）与热切换（GET/POST /api/mode + SSE mode:updated）；
- * - 无人值守模式下 buildState 跳过工作区与项目扫描；
- * - MCP 工具集随模式动态切换（standard 暴露 6 个 project_runner_*；unattended 仅暴露 5 个 service_*）；
- * - 无项目自由命令启动（command / argv / env / waitReady）、日志查看、停止、重启与历史再启动（含 env 保持与历史轨迹关联）；
- * - `POST /api/runs/command` 与 `restartAll`。
- */
-
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import * as os from 'node:os'
 import { join } from 'node:path'
@@ -24,7 +15,7 @@ async function createTempDir(prefix: string): Promise<string> {
 
 /** 在临时目录创建一个简单的 Bun HTTP 服务脚本（无 package.json / pom.xml，不是任何项目）。 */
 async function createStandaloneScriptDir(): Promise<{ dir: string; scriptPath: string }> {
-  const dir = await createTempDir('prun-unattended-cwd-')
+  const dir = await createTempDir('prun-direct-cwd-')
   const scriptPath = join(dir, 'server.ts')
   await writeFile(
     scriptPath,
@@ -80,139 +71,46 @@ afterEach(async () => {
   }
 })
 
-describe('无人值守模式（Unattended Mode）', () => {
-  test('模式切换持久化、跳过工作区扫描，且 MCP 工具集随模式实时切换', async () => {
-    const home = await createTempDir('prun-mode-home-')
-    const daemon = await startDaemon({
-      prunHome: home,
-      port: 0,
-      unattended: true,
-      stopGraceMs: 1000,
-      installSignalHandlers: false,
-    })
-    runningDaemons.push(daemon)
-
-    // 1. 初始状态即为 unattended，/api/health、/api/auth/status、/api/state 均返回 mode=unattended 且无工作区。
-    expect(daemon.meta.mode).toBe('unattended')
-    const authRes = await fetch(`${daemon.meta.url}/api/auth/status`)
-    const authData = (await authRes.json()) as { mode: string }
-    expect(authData.mode).toBe('unattended')
-
-    const stateRes = await fetch(`${daemon.meta.url}/api/state`)
-    const stateData = (await stateRes.json()) as {
-      mode: string
-      workspaces: unknown[]
-      workspace: unknown
+describe('直接启动服务', () => {
+  test('MCP 直跑默认关闭，显式启用后保留项目工具', async () => {
+    const listTools = async (url: string): Promise<string[]> => {
+      const response = await callMcpHttp(url, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+      const result = response.result as { tools: Array<{ name: string }> }
+      return result.tools.map((tool) => tool.name).sort()
     }
-    expect(stateData.mode).toBe('unattended')
-    expect(stateData.workspaces).toEqual([])
-    expect(stateData.workspace).toBeNull()
 
-    // 2. 无人值守模式下 /mcp 仅暴露 5 个无项目 service_* 工具。
-    const unattendedToolsResp = await callMcpHttp(daemon.meta.url, {
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'tools/list',
-      params: {},
-    })
-    const unattendedTools = ((unattendedToolsResp.result as { tools: Array<{ name: string }> }).tools).map((t) => t.name)
-    expect(unattendedTools.sort()).toEqual([
-      'service_list',
-      'service_logs',
-      'service_restart',
-      'service_start',
-      'service_stop',
-    ])
-
-    // 3. 监听 SSE 并热切换回 standard 模式，验证收到 mode:updated 事件且 MCP 立即切回 6 个 project_runner_* 工具。
-    const sseAbort = new AbortController()
-    const sseEvents: string[] = []
-    const sseRes = await fetch(`${daemon.meta.url}/events`, { signal: sseAbort.signal })
-    const sseReader = sseRes.body!.getReader()
-    const ssePump = (async () => {
-      const dec = new TextDecoder()
-      try {
-        while (true) {
-          const { done, value } = await sseReader.read()
-          if (done) break
-          sseEvents.push(dec.decode(value))
-        }
-      } catch {
-        // 忽略中止错误
-      }
-    })()
-
-    const switchRes = await fetch(`${daemon.meta.url}/api/mode`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ mode: 'standard' }),
-    })
-    expect(switchRes.status).toBe(200)
-    expect(((await switchRes.json()) as { mode: string }).mode).toBe('standard')
-
-    await Bun.sleep(80)
-    sseAbort.abort()
-    await ssePump
-    expect(sseEvents.join('')).toContain('event: mode:updated')
-    expect(sseEvents.join('')).toContain('"mode":"standard"')
-
-    const standardToolsResp = await callMcpHttp(daemon.meta.url, {
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'tools/list',
-      params: {},
-    })
-    const standardTools = ((standardToolsResp.result as { tools: Array<{ name: string }> }).tools).map((t) => t.name)
-    expect(standardTools.sort()).toEqual([
+    const projectTools = [
       'project_runner_list',
       'project_runner_logs',
       'project_runner_orchestration',
       'project_runner_restart',
       'project_runner_start',
       'project_runner_stop',
+    ]
+    const home = await createTempDir('prun-direct-mcp-')
+    const options = { prunHome: home, port: 0, installSignalHandlers: false }
+    const standard = await startDaemon({ ...options, allowMcpCommands: false })
+    runningDaemons.push(standard)
+    expect(await listTools(standard.meta.url)).toEqual(projectTools)
+    const echo = await standard.core.runner.startCommand({ command: 'echo prun-direct-shell' })
+    const log = await standard.core.runner.readRunLogChunks(echo.id)
+    expect(JSON.stringify(log.chunks)).toContain('prun-direct-shell')
+    await standard.shutdown()
+
+    const enabled = await startDaemon({ ...options, allowMcpCommands: true })
+    runningDaemons.push(enabled)
+    expect(await listTools(enabled.meta.url)).toEqual([
+      ...projectTools, 'service_list', 'service_logs', 'service_restart', 'service_start', 'service_stop',
     ])
+  }, 20_000)
 
-    // 4. 在标准模式下，显式携带 x-prun-mode: unattended 仍可访问无人值守工具集（供 prun mcp --unattended 使用）。
-    const headerOverrideResp = await callMcpHttp(
-      daemon.meta.url,
-      { jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} },
-      { 'x-prun-mode': 'unattended' },
-    )
-    const overrideTools = ((headerOverrideResp.result as { tools: Array<{ name: string }> }).tools).map((t) => t.name)
-    expect(overrideTools.sort()).toEqual([
-      'service_list',
-      'service_logs',
-      'service_restart',
-      'service_start',
-      'service_stop',
-    ])
-
-    // 5. 切回 unattended 后重启 Daemon（不显式传 unattended），应自动恢复持久化的 unattended 模式。
-    await fetch(`${daemon.meta.url}/api/mode`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ mode: 'unattended' }),
-    })
-    await daemon.shutdown()
-    runningDaemons.pop()
-
-    const restarted = await startDaemon({
-      prunHome: home,
-      port: 0,
-      stopGraceMs: 1000,
-      installSignalHandlers: false,
-    })
-    runningDaemons.push(restarted)
-    expect(restarted.meta.mode).toBe('unattended')
-  })
-
-  test('MCP 无人值守全生命周期：service_start -> service_list -> service_logs -> service_restart -> service_stop -> 历史再启动', async () => {
-    const home = await createTempDir('prun-unattended-home-')
+  test('MCP 直接启动服务全生命周期：service_start -> service_list -> service_logs -> service_restart -> service_stop -> 历史再启动', async () => {
+    const home = await createTempDir('prun-direct-home-')
     const { dir, scriptPath } = await createStandaloneScriptDir()
     const daemon = await startDaemon({
       prunHome: home,
       port: 0,
-      unattended: true,
+      allowMcpCommands: true,
       stopGraceMs: 1000,
       installSignalHandlers: false,
     })
@@ -227,7 +125,7 @@ describe('无人值守模式（Unattended Mode）', () => {
         name: 'service_start',
         arguments: {
           name: 'ai-demo-api',
-          command: `${JSON.stringify(process.execPath)} run ${JSON.stringify(scriptPath)}`,
+          argv: [process.execPath, 'run', scriptPath],
           cwd: dir,
           env: { SERVICE_TAG: 'alpha-42' },
           waitReady: true,
@@ -329,35 +227,48 @@ describe('无人值守模式（Unattended Mode）', () => {
     })
     expect(JSON.stringify(stopAllResp)).toContain('已停止全部 1 个服务')
     expect(daemon.core.runner.listActiveRuns().length).toBe(0)
-  })
+  }, 20_000)
 
-  test('REST /api/runs/command 支持 argv 直起与 restartAll 并发重启', async () => {
+  test('CLI 保留参数边界，工作区批量停止不影响直跑服务', async () => {
     const home = await createTempDir('prun-cmd-rest-home-')
     const { dir, scriptPath } = await createStandaloneScriptDir()
     const daemon = await startDaemon({
       prunHome: home,
       port: 0,
-      unattended: true,
+      allowMcpCommands: false,
       stopGraceMs: 1000,
       installSignalHandlers: false,
     })
     runningDaemons.push(daemon)
 
-    const startRes = await fetch(`${daemon.meta.url}/api/runs/command`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        name: 'argv-worker',
-        argv: [process.execPath, 'run', scriptPath],
-        cwd: dir,
-        waitReady: true,
-        waitTimeoutSec: 10,
-      }),
-    })
-    expect(startRes.status).toBe(200)
-    const started = (await startRes.json()) as { run: { id: string; status: string; adHoc?: boolean } }
+    await daemon.core.store.registerWorkspace(dir, {})
+    const executable = join(import.meta.dir, '../../dist', process.platform === 'win32' ? 'prun.exe' : 'prun')
+    const cli = await Bun.file(executable).exists()
+      ? [executable]
+      : [process.execPath, 'run', join(import.meta.dir, '../../src/index.ts')]
+    const child = Bun.spawn([
+      ...cli,
+      'run', '--home', home, '--port', String(daemon.meta.port), '--cwd', dir,
+      '--name', 'argv-worker', '--wait', '--json', '--',
+      process.execPath, 'run', scriptPath, '--literal-flag', '', 'two words',
+    ], { stdout: 'pipe', stderr: 'pipe' })
+    const [output, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+    ])
+    expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: '' })
+    const started = JSON.parse(output) as { run: { id: string; status: string; adHoc?: boolean; launchSpec?: { argv?: string[] } } }
     expect(started.run.status).toBe('running')
     expect(started.run.adHoc).toBe(true)
+    expect(started.run.launchSpec?.argv?.slice(-3)).toEqual(['--literal-flag', '', 'two words'])
+
+    const projectStop = await fetch(`${daemon.meta.url}/api/runs/stop-all`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ root: dir }),
+    })
+    expect(projectStop.status).toBe(200)
+    expect(((await projectStop.json()) as { stopped: unknown[] }).stopped).toEqual([])
+    expect(daemon.core.runner.listActiveRuns().some((run) => run.id === started.run.id)).toBe(true)
 
     const restartAllRes = await fetch(`${daemon.meta.url}/api/runs/restart-all`, {
       method: 'POST',
@@ -372,5 +283,71 @@ describe('无人值守模式（Unattended Mode）', () => {
     expect(restarted.restarted.length).toBe(1)
     expect(restarted.failed.length).toBe(0)
     expect(restarted.restarted[0]!.id).not.toBe(started.run.id)
+  }, 20_000)
+
+  test('关闭 Daemon 释放端口，重启后仅手动恢复可运行的历史服务', async () => {
+    const home = await createTempDir('prun-direct-shutdown-')
+    const { dir, scriptPath } = await createStandaloneScriptDir()
+    const options = { prunHome: home, port: 0, stopGraceMs: 1000, installSignalHandlers: false }
+    const daemon = await startDaemon(options)
+    runningDaemons.push(daemon)
+    const run = await daemon.core.runner.startCommand({
+      argv: [process.execPath, 'run', scriptPath], cwd: dir, waitReady: true,
+    })
+    expect(run.url).not.toBeNull()
+    expect(await (await fetch(run.url!)).text()).toBe('ok:default-tag')
+    const needsEnv = await daemon.core.runner.startCommand({
+      argv: [process.execPath, 'run', scriptPath], cwd: dir, name: 'env-worker',
+      env: { SERVICE_TAG: 'session-only' }, waitReady: true,
+    })
+    await daemon.shutdown()
+    expect(await fetch(run.url!).then(() => true, () => false)).toBe(false)
+    expect(await Bun.file(scriptPath).exists()).toBe(true)
+
+    const restarted = await startDaemon(options)
+    runningDaemons.push(restarted)
+    expect(restarted.core.runner.listActiveRuns()).toEqual([])
+    const historical = await restarted.core.runner.getRun(run.id)
+    expect(historical?.status).toBe('stopped')
+    await expect(restarted.core.runner.restartRun(needsEnv.id)).rejects.toThrow('SERVICE_TAG')
+    expect(restarted.core.runner.listActiveRuns()).toEqual([])
+    const revived = await restarted.core.runner.restartRun(run.id, { waitReady: true })
+    expect(revived.id).not.toBe(run.id)
+    expect(revived.status).toBe('running')
+  }, 20_000)
+
+  test('停止仍在准备运行环境的直接启动时不创建服务进程', async () => {
+    const home = await createTempDir('prun-direct-cancel-')
+    const { dir, scriptPath } = await createStandaloneScriptDir()
+    const daemon = await startDaemon({ prunHome: home, port: 0, installSignalHandlers: false })
+    runningDaemons.push(daemon)
+    let entered!: () => void
+    let release!: () => void
+    const preparing = new Promise<void>((resolve) => { entered = resolve })
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    const original = daemon.core.runtime.resolveRuntimeEnv.bind(daemon.core.runtime)
+    const resolution = spyOn(daemon.core.runtime, 'resolveRuntimeEnv').mockImplementation(async (options) => {
+      entered()
+      await pending
+      return original(options)
+    })
+    const launched = daemon.core.runner.startCommand({
+      argv: [process.execPath, 'run', scriptPath], cwd: dir,
+    }).catch(() => null)
+    try {
+      await preparing
+      const [starting] = daemon.core.runner.listActiveRuns()
+      expect(starting?.status).toBe('starting')
+      const stopping = daemon.core.runner.stopRun(starting!.id)
+      release()
+      const [stopped] = await Promise.all([stopping, launched])
+      expect(stopped.status).toBe('stopped')
+      expect(stopped.pid).toBeNull()
+      expect(daemon.core.runner.listActiveRuns()).toEqual([])
+    } finally {
+      release()
+      await launched
+      resolution.mockRestore()
+    }
   })
 })

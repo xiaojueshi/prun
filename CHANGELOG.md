@@ -3,6 +3,25 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本 (SemVer)](https://semver.org/lang/zh-CN/) 规范。
 提交记录通过 `bun run changelog` / `bun run release <version>` 自动归类生成，并在发布时同步至 GitHub Release Notes。
 
+## [0.4.3] - 2026-12-29
+
+### 修复 (Fixed)
+
+- **ci**: 所有平台改用 GitHub 免费原生 runner 以全量启用 AOT ([405f673](https://github.com/xiaojueshi/prun/commit/405f673597b34fcd6796a6f2eec35774440d1ec4))
+- **ci**: 使用 macos-15 运行 darwin-arm64 构建 ([7ad611e](https://github.com/xiaojueshi/prun/commit/7ad611efaff3a0fe63442540764f34ebf7d57de7))
+- **ci**: 使用 macos-15-intel 运行 darwin-x64 构建 ([b49de61](https://github.com/xiaojueshi/prun/commit/b49de6160112998632d725c8c5d176c916185cd8))
+
+## [0.4.2] - 2026-12-29
+
+### 修复 (Fixed)
+
+- **windows**: 修复安装脚本校验清单解析并隐藏子进程控制台窗口 ([b30a970](https://github.com/xiaojueshi/prun/commit/b30a97029876bc4ebf48cdddf90c265e643c8868))
+
+### 优化与变更 (Changed)
+
+- **build**: 采用 Bun 1.5 AOT 编译并完善 README 文档 ([169055d](https://github.com/xiaojueshi/prun/commit/169055d8e4e06d13e5030a6e1aa3feee13ae7fb0))
+- **ui**: 前端非首屏组件按需懒加载以缩减首屏主包 ([d3efcc8](https://github.com/xiaojueshi/prun/commit/d3efcc846e8d36c92871dcbd665e476c2b11f288))
+
 ## [0.4.1] - 2026-12-15
 
 ### 修复 (Fixed)
@@ -68,6 +87,8 @@
 - SSE 实时事件流、NDJSON 结构化日志落盘与端口冲突归因诊断
 - 内置 CLI 自动更新（`prun update`），基于 Release 静态 `manifest.json` 绕开 GitHub API 限流，支持多镜像源自动回退与 SHA-256 强制校验
 - 配置 GitHub Actions CI 与 5 平台自动打包发布流水线（`darwin-arm64`、`darwin-x64`、`linux-x64`、`linux-arm64`、`windows-x64`）及跨平台一键安装脚本
+
+
 
 
 

@@ -1,6 +1,6 @@
 {
   "name": "prun",
-  "version": "0.4.1",
+  "version": "0.4.3",
   "description": "独立的、多 Agent 通用的本地多项目运行器（单文件二进制）",
   "type": "module",
   "private": true,
@@ -19,7 +19,7 @@
     "typecheck:web": "bun run --cwd web typecheck",
     "build:ui": "bun run --cwd web build",
     "embed:ui": "bun run scripts/embed-ui.ts",
-    "build:bin": "bun build src/index.ts --compile --minify --outfile dist/prun",
+    "build:bin": "bun build src/index.ts --compile --aot --minify --outfile dist/prun",
     "build": "bun run build:ui && bun run embed:ui && bun run build:bin",
     "package:release": "bun run scripts/package-release.ts",
     "changelog": "bun run scripts/changelog.ts",

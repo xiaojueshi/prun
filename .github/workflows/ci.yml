@@ -43,3 +43,24 @@ jobs:
 
       - name: Run full test suite
         run: bun test
+
+  direct-service-native:
+    name: Direct Service (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install dependencies
+        run: |
+          bun install --frozen-lockfile --registry=https://registry.npmjs.org
+          bun install --cwd web --frozen-lockfile --registry=https://registry.npmjs.org
+      - name: Build Web UI and single-file binary
+        run: bun run build
+      - name: Verify direct service lifecycle
+        run: bun test tests/features/direct-service.test.ts

@@ -22,8 +22,8 @@
 import { spawn } from 'node:child_process'
 import * as os from 'node:os'
 import { resolve } from 'node:path'
-import { MiseManager, PrunStore, type FullStateSnapshot } from '../core/index.ts'
-import type { DaemonMode, LogChunk, RunSnapshot } from '../core/types.ts'
+import { MiseManager, type FullStateSnapshot } from '../core/index.ts'
+import type { LogChunk, RunSnapshot } from '../core/types.ts'
 import { DaemonClient, readDaemonMeta } from '../daemon/client.ts'
 import { DEFAULT_DAEMON_HOST, DEFAULT_DAEMON_PORT, PRUN_VERSION, startDaemon } from '../daemon/server.ts'
 import { runStdioMcpBridge } from '../mcp/stdio-bridge.ts'
@@ -40,6 +40,7 @@ import {
 interface ParsedArgs {
   positionals: string[]
   flags: Record<string, string | boolean>
+  commandArgv?: readonly string[]
 }
 
 /**
@@ -70,15 +71,14 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   const token = stringFlag(parsed.flags, 'token')
   const lan = parsed.flags.lan === true
   const lanNoAuth = parsed.flags['lan-no-auth'] === true
-  const unattended = parsed.flags.unattended === true
-  const client = new DaemonClient({ prunHome, host, port, token, lan, lanNoAuth, unattended })
+  const client = new DaemonClient({ prunHome, host, port, token, lan, lanNoAuth })
   const finishUpdateCheck = startPassiveUpdateCheck({ cmd, asJson, prunHome })
 
   try {
     let exitCode: number
     switch (cmd) {
       case 'daemon':
-        exitCode = await handleDaemon(parsed, client, { prunHome, host, port, token, lan, lanNoAuth, unattended, asJson })
+        exitCode = await handleDaemon(parsed, client, { prunHome, host, port, token, lan, lanNoAuth, asJson })
         break
       case 'mcp':
         await runStdioMcpBridge({
@@ -86,15 +86,11 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           host,
           port,
           token,
-          unattended,
           defaultRoot: stringFlag(parsed.flags, 'root') ?? process.cwd(),
         })
         return 0
       case 'ui':
-        exitCode = await handleUi(parsed, client, { unattended, asJson })
-        break
-      case 'mode':
-        exitCode = await handleMode(parsed, client, { prunHome, asJson })
+        exitCode = await handleUi(parsed, client, asJson)
         break
       case 'run':
         exitCode = await handleRunCommand(parsed, client, asJson)
@@ -157,7 +153,6 @@ async function handleDaemon(
     token?: string
     lan: boolean
     lanNoAuth: boolean
-    unattended: boolean
     asJson: boolean
   },
 ): Promise<number> {
@@ -174,9 +169,8 @@ async function handleDaemon(
       console.log(JSON.stringify(result, null, 2))
     } else if (alive !== null) {
       const rssMb = ((Number(alive.health.memoryRssBytes ?? 0)) / 1024 / 1024).toFixed(1)
-      const modeLabel = alive.health.mode === 'unattended' ? '无人值守' : '标准'
       console.log(
-        `prun Daemon 运行中：${alive.url} (PID=${alive.health.pid}, 模式=${modeLabel}, 活跃运行=${alive.health.activeRuns}, RSS=${rssMb} MB)`,
+        `prun Daemon 运行中：${alive.url} (PID=${alive.health.pid}, 活跃运行=${alive.health.activeRuns}, RSS=${rssMb} MB)`,
       )
       printLanAccessInfo(alive.health.lanEnabled === true, alive.health.lanUrls, client.getEffectiveToken(), alive.health.tokenRequired === true)
     } else {
@@ -239,14 +233,12 @@ async function handleDaemon(
         token: opts.token,
         lan: opts.lan,
         lanNoAuth: opts.lanNoAuth,
-        unattended: opts.unattended,
         installSignalHandlers: true,
       })
       if (opts.asJson) {
         console.log(JSON.stringify({ ok: true, ...daemon.meta, reconciled: daemon.reconcileReport }))
       } else {
-        const modeLabel = daemon.meta.mode === 'unattended' ? '，无人值守模式' : ''
-        console.log(`prun Daemon 已在前台启动：${daemon.meta.url} (PID=${daemon.meta.pid}${modeLabel})`)
+        console.log(`prun Daemon 已在前台启动：${daemon.meta.url} (PID=${daemon.meta.pid})`)
         printLanAccessInfo(daemon.meta.lanEnabled, daemon.meta.lanUrls, daemon.token, daemon.meta.tokenRequired)
         if (daemon.reconcileReport.reapedCount > 0) {
           console.log(`启动自愈已清理 ${daemon.reconcileReport.reapedCount} 个上次异常残留进程`)
@@ -258,15 +250,11 @@ async function handleDaemon(
     }
 
     const url = await client.ensureRunning()
-    if (opts.unattended) {
-      await client.requestJson('POST', '/api/mode', { mode: 'unattended' })
-    }
     const alive = await client.probe()
     if (opts.asJson) {
       console.log(JSON.stringify({ ok: true, url, ...(alive?.health ?? {}) }, null, 2))
     } else {
-      const modeLabel = alive?.health.mode === 'unattended' ? ', 模式=无人值守' : ''
-      console.log(`prun Daemon 已就绪：${url} (PID=${alive?.health.pid ?? '-'}${modeLabel})`)
+      console.log(`prun Daemon 已就绪：${url} (PID=${alive?.health.pid ?? '-'})`)
       printLanAccessInfo(alive?.health.lanEnabled === true, alive?.health.lanUrls, client.getEffectiveToken(), alive?.health.tokenRequired === true)
     }
     return 0
@@ -275,26 +263,17 @@ async function handleDaemon(
   throw new Error(`未知 daemon 子操作：${action}（可选：start / stop / status / restart）`)
 }
 
-async function handleUi(
-  parsed: ParsedArgs,
-  client: DaemonClient,
-  opts: { unattended: boolean; asJson: boolean },
-): Promise<number> {
+async function handleUi(parsed: ParsedArgs, client: DaemonClient, asJson: boolean): Promise<number> {
   const explicitRoot = stringFlag(parsed.flags, 'root')
   const cwd = resolve(explicitRoot ?? process.cwd())
   const baseUrl = await client.ensureRunning()
-  if (opts.unattended) {
-    await client.requestJson('POST', '/api/mode', { mode: 'unattended' })
-  }
-  // 仅当显式指定 --root，或当前目录并非用户主目录/系统根目录且非无人值守模式时自动登记为工作区。
+  // 仅当显式指定 --root，或当前目录并非用户主目录/系统根目录时自动登记为工作区，避免误把整个家目录加入扫描。
   const isHomeOrFsRoot = cwd === resolve(os.homedir()) || cwd === '/' || /^[A-Za-z]:\\?$/.test(cwd)
   const alive = await client.probe()
-  const isUnattended = opts.unattended || alive?.health.mode === 'unattended'
   const activeToken = client.getEffectiveToken()
   let targetUrl = `${baseUrl}/`
   const params = new URLSearchParams()
-  const registerRoot = !isUnattended && (explicitRoot !== undefined || !isHomeOrFsRoot)
-  if (registerRoot) {
+  if (explicitRoot !== undefined || !isHomeOrFsRoot) {
     await client.requestJson('POST', '/api/workspaces', { root: cwd })
     params.set('root', cwd)
   }
@@ -310,63 +289,17 @@ async function handleUi(
     openInBrowser(targetUrl)
   }
 
-  if (opts.asJson) {
+  if (asJson) {
     console.log(JSON.stringify({
       ok: true,
       url: targetUrl,
-      mode: isUnattended ? 'unattended' : 'standard',
-      root: registerRoot ? cwd : null,
+      root: explicitRoot !== undefined || !isHomeOrFsRoot ? cwd : null,
       lanEnabled: alive?.health.lanEnabled === true,
       lanUrls: alive?.health.lanUrls ?? [],
     }))
   } else {
-    console.log(`prun Web UI${isUnattended ? '（无人值守模式）' : ''}：${targetUrl}`)
+    console.log(`prun Web UI：${targetUrl}`)
     printLanAccessInfo(alive?.health.lanEnabled === true, alive?.health.lanUrls, activeToken, alive?.health.tokenRequired === true)
-  }
-  return 0
-}
-
-async function handleMode(
-  parsed: ParsedArgs,
-  client: DaemonClient,
-  opts: { prunHome?: string; asJson: boolean },
-): Promise<number> {
-  const target = parsed.positionals[1]?.trim().toLowerCase()
-  const alive = await client.probe()
-
-  if (target === undefined || target.length === 0) {
-    let mode: DaemonMode
-    if (alive !== null) {
-      const res = await client.requestJson<{ mode: DaemonMode }>('GET', '/api/mode', undefined, { autoStart: false })
-      mode = res.mode
-    } else {
-      const store = new PrunStore(getPrunPaths(opts.prunHome))
-      mode = await store.getDaemonMode()
-    }
-    if (opts.asJson) {
-      console.log(JSON.stringify({ ok: true, mode, daemonRunning: alive !== null }, null, 2))
-    } else {
-      console.log(`当前模式：${mode === 'unattended' ? 'unattended（无人值守模式）' : 'standard（标准工作区模式）'}`)
-    }
-    return 0
-  }
-
-  if (target !== 'standard' && target !== 'unattended') {
-    throw new Error(`无效模式：${target}（可选：standard / unattended）`)
-  }
-
-  const nextMode = target as DaemonMode
-  if (alive !== null) {
-    await client.requestJson('POST', '/api/mode', { mode: nextMode }, { autoStart: false })
-  } else {
-    const store = new PrunStore(getPrunPaths(opts.prunHome))
-    await store.setDaemonMode(nextMode)
-  }
-
-  if (opts.asJson) {
-    console.log(JSON.stringify({ ok: true, mode: nextMode, daemonRunning: alive !== null }, null, 2))
-  } else {
-    console.log(`已切换为 ${nextMode === 'unattended' ? '无人值守模式（unattended）' : '标准工作区模式（standard）'}`)
   }
   return 0
 }
@@ -376,21 +309,22 @@ async function handleRunCommand(
   client: DaemonClient,
   asJson: boolean,
 ): Promise<number> {
-  const command = parsed.positionals.slice(1).join(' ').trim()
-  if (command.length === 0) {
-    throw new Error('请提供要运行的命令，例如：prun run "python3 -m http.server 8000" --name web')
+  const command = parsed.positionals[1]?.trim()
+  const argv = parsed.commandArgv
+  if (parsed.positionals.length > 2 || (argv !== undefined && (argv.length === 0 || command !== undefined))
+    || (argv === undefined && !command)) {
+    throw new Error('请使用 prun run "完整命令"，或 prun run [选项] -- 程序 参数')
   }
   const cwd = resolve(stringFlag(parsed.flags, 'cwd') ?? process.cwd())
   const name = stringFlag(parsed.flags, 'name')
-  const mode = parsed.flags.oneshot === true ? 'oneshot' : 'service'
   const waitReady = parsed.flags.wait === true || parsed.flags['wait-ready'] === true
   const waitTimeoutSec = numberFlag(parsed.flags, 'wait-timeout')
 
   const res = await client.requestJson<{ run: RunSnapshot }>('POST', '/api/runs/command', {
     command,
+    argv,
     cwd,
     name,
-    mode,
     waitReady,
     waitTimeoutSec,
   })
@@ -411,26 +345,6 @@ async function handleList(parsed: ParsedArgs, client: DaemonClient, asJson: bool
     return 0
   }
 
-  if (state.mode === 'unattended') {
-    console.log(`无人值守模式（运行中 ${state.overview.running.length} 个，近期历史 ${state.overview.finished.length} 条）`)
-    if (state.overview.running.length > 0) {
-      console.log('\n运行中服务：')
-      for (const run of state.overview.running) {
-        const ports = run.ports.length > 0 ? ` ports=${run.ports.join(',')}` : ''
-        const url = run.url !== null ? ` ${run.url}` : ''
-        console.log(`  * ${run.projectName} [${run.status}] runId=${run.id} pid=${run.pid ?? '-'}${ports}${url}`)
-        console.log(`    cwd=${run.cwd} cmd=${run.command}`)
-      }
-    }
-    if (state.overview.finished.length > 0) {
-      console.log('\n最近已结束：')
-      for (const run of state.overview.finished.slice(0, 10)) {
-        console.log(`  - ${run.projectName} [${run.status}] runId=${run.id} cmd=${run.command}`)
-      }
-    }
-    return 0
-  }
-
   const ws = state.workspace
   console.log(`工作区：${ws?.root ?? root}（共 ${ws?.projects.length ?? 0} 个项目，全局 ${state.overview.totals.running} 个运行中）`)
   for (const project of ws?.projects ?? []) {
@@ -446,7 +360,7 @@ async function handleList(parsed: ParsedArgs, client: DaemonClient, asJson: bool
     for (const run of state.overview.running) {
       const ports = run.ports.length > 0 ? ` ports=${run.ports.join(',')}` : ''
       const url = run.url !== null ? ` ${run.url}` : ''
-      console.log(`  * ${run.projectName} [${run.status}] runId=${run.id} pid=${run.pid ?? '-'}${ports}${url}`)
+      console.log(`  * ${run.projectName}${run.adHoc ? '（直接启动）' : ''} [${run.status}] runId=${run.id} pid=${run.pid ?? '-'}${ports}${url}`)
     }
   }
   return 0
@@ -838,8 +752,7 @@ async function resolveRunId(
   ) ?? all.find(
     (run) =>
       run.projectId.toLowerCase() === lower
-      || run.projectName.toLowerCase() === lower
-      || run.projectName.toLowerCase().includes(lower),
+      || run.projectName.toLowerCase() === lower,
   )
   if (byProject !== undefined) return byProject.id
 
@@ -889,7 +802,7 @@ function openInBrowser(url: string): void {
       ? ['cmd.exe', ['/c', 'start', '', url]]
       : ['xdg-open', [url]]
   try {
-    const child = spawn(cmd, args, { detached: true, stdio: 'ignore' })
+    const child = spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true })
     child.unref()
   } catch {
     // 无图形环境时静默回退为打印 URL。
@@ -907,6 +820,9 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
 
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i]!
+    if (token === '--' && positionals[0] === 'run') {
+      return { positionals, flags, commandArgv: argv.slice(i + 1) }
+    }
     if (token.startsWith('--')) {
       const eq = token.indexOf('=')
       if (eq !== -1) {
@@ -956,14 +872,14 @@ function printHelp(): void {
   prun <command> [options]
 
 核心子命令：
-  daemon [start|stop|status|restart] [--unattended] [--lan] [--lan-no-auth] [--token <token>] [-f|--foreground]
+  daemon [start|stop|status|restart] [--lan] [--lan-no-auth] [--token <token>] [-f|--foreground]
                                        管理全局单实例守护进程（默认 127.0.0.1:4567）；
                                        Daemon 同时托管内置 Web UI 与 MCP，\`daemon stop\` 会一并停止全部托管服务与 UI
-  ui [--unattended] [--root <dir>] [--no-open] [--lan] [--token <token>]
+  ui [--root <dir>] [--no-open] [--lan] [--token <token>]
                                        复用（或自动拉起）Daemon 并在浏览器中打开内置 Web UI，不额外启动独立进程
-  mcp [--unattended] [--root <dir>]    启动极轻 stdio MCP 桥接（自动拉起守护进程并复用本机口令）
-  mode [standard|unattended]           查看或切换守护进程运行模式（标准工作区模式 / 无人值守无项目模式）
-  run <command> [--name <name>] [--cwd <dir>] [--oneshot] [--wait]
+  mcp [--root <dir>]                   启动极轻 stdio MCP 桥接（自动拉起守护进程并复用本机口令）
+  run "<command>" [--name <name>] [--cwd <dir>] [--wait]
+  run [选项] -- <程序> [参数…]
                                        直接运行任意命令作为托管服务（无需工作区或项目扫描）
   list [--root <dir>] [--refresh]      列出工作区项目与运行中的服务
   start <project> [--task <id>] [--wait] [--orchestration <name>]
@@ -983,7 +899,6 @@ function printHelp(): void {
   --json                               以结构化 JSON 输出（适合 Agent 与脚本集成）
   --root <dir>                         指定目标工作区目录（默认当前目录）
   --port <port> / --host <host>        覆盖 Daemon 监听端口或地址（亦可用 PRUN_PORT / PRUN_HOST）
-  --unattended                         以无人值守模式启动（隐藏工作区/项目概念，MCP 仅暴露无项目 service_* 工具，亦可用 PRUN_UNATTENDED=1）
   --lan                                开启局域网访问（监听 0.0.0.0 并默认强制启用持久化口令 ~/.prun/lan-token，亦可用 PRUN_LAN=1）
   --lan-no-auth                        仅限隔离内网：在 --lan 模式下显式关闭强制口令鉴权（亦可用 PRUN_LAN_NO_AUTH=1）
   --token <token>                      指定访问口令（保护 /api、/events、/mcp，亦可用 PRUN_TOKEN）

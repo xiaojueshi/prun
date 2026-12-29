@@ -39,8 +39,6 @@ export interface PrunPaths {
   readonly lanToken: string
   /** 用户自定义运行环境路径与 `prun` 全局默认版本配置文件。 */
   readonly runtimes: string
-  /** 守护进程全局配置文件（例如当前运行模式 `standard` / `unattended`）。 */
-  readonly config: string
   /** 临时运行产物目录（存放 `@argfile` 与 Java 8 Manifest-only `classpath.jar`）。 */
   readonly tmpDir: string
 }
@@ -87,7 +85,6 @@ export function getPrunPaths(overrideHome?: string): PrunPaths {
     updateState: join(home, 'update-state.json'),
     lanToken: join(home, 'lan-token'),
     runtimes: join(home, 'runtimes.json'),
-    config: join(home, 'config.json'),
     tmpDir: join(home, 'tmp'),
   }
 }
