@@ -44,7 +44,9 @@ prun restart --all --changed-only --json
 prun stop <project> --json
 ```
 
-## 2. MCP 工具标准工作流（6 个工具）
+## 2. MCP 工具标准工作流
+
+### 标准工作区模式（6 个 `project_runner_*` 工具）
 
 1. **`project_runner_list`**（操作前先调用）：查看工作区内的项目列表（`id`、类型、角色、默认任务、`launchFrom`、是否就绪）、编排列表以及当前全部运行中服务的 `runId` / `pid` / 监听端口 / URL。
 2. **`project_runner_start`**：按项目名、ID（如 `java:order-service`）或相对路径启动服务；支持 `task` 指定特定任务（如 `install-deps`、`script:build`），需要确认端口就绪后再联调时可传 `waitReady: true`。
@@ -52,6 +54,16 @@ prun stop <project> --json
 4. **`project_runner_restart`**：重启单个服务（`run` / `project`）或批量并发重启工作区（`all: true`）/ 全局（`global: true`），修改代码后推荐配合 `changedOnly: true` 只重启源码或配置有变动的服务。
 5. **`project_runner_stop`**：停止单个服务（`run` / `project`）、整个工作区（`all: true`）或全局（`global: true`），底层自动终止整棵进程树并清扫逃逸子进程。
 6. **`project_runner_orchestration`**：通过 `action`（`list` / `start` / `stop` / `save` / `delete`）管理一键错峰或按就绪顺序串联（`waitReady`）的多服务编排组合。
+
+### 无人值守模式（`--unattended`，5 个无项目 `service_*` 工具）
+
+通过 `prun daemon start --unattended`、`prun ui --unattended`、`prun mcp --unattended`、`prun mode unattended` 或在 Web UI 侧边栏切换至「无人值守」模式后，不再存在工作区与项目扫描概念，MCP 仅暴露以下 5 个无项目服务工具：
+
+1. **`service_list`**：列出所有运行中服务与近期历史运行（含 `runId`、状态、端口、URL、`cwd` 与启动命令）。
+2. **`service_start`**：直接运行任意命令或服务（传入 `command` 或 `argv`，可选 `cwd`、`name`、`mode`、`env`、`envFile`、`toolVersions`、`waitReady`）。
+3. **`service_restart`**：按 `runId` / 服务名重启运行中服务（或重新启动已停止的历史服务），或传 `all: true` 并发重启全部运行中服务。
+4. **`service_stop`**：按 `runId` / 服务名停止单个服务，或传 `all: true` 停止全部活跃服务。
+5. **`service_logs`**：读取运行中或历史服务的尾部日志与失败/端口冲突诊断。
 
 ## 3. 工作目录、运行环境、环境变量与局域网提示
 

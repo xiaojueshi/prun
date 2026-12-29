@@ -159,13 +159,15 @@ export function OverviewView({
                     </span>
                   </button>
                   <div className="flex items-center gap-1.5">
-                    <button
-                      onClick={() => onSelectWorkspace(root)}
-                      title="打开工作区"
-                      className="rounded-md p-1.5 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" />
-                    </button>
+                    {!runs.every((r) => r.adHoc === true) ? (
+                      <button
+                        onClick={() => onSelectWorkspace(root)}
+                        title="打开工作区"
+                        className="rounded-md p-1.5 text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                      </button>
+                    ) : null}
                     <button
                       onClick={() => triggerConfirm(`restart:${root}`, () => onRestartAll(root, changedOnly))}
                       className="rounded-md border border-zinc-200 px-2 py-1 text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
@@ -281,7 +283,13 @@ function RunRow({
           </span>
           <StatusBadge status={run.status} compact />
           <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
-            {run.kind === 'java' ? 'Java' : run.kind === 'frontend' ? '前端' : run.kind}
+            {run.kind === 'java'
+              ? 'Java'
+              : run.kind === 'frontend'
+                ? '前端'
+                : run.kind === 'command'
+                  ? '自由服务'
+                  : run.kind}
           </span>
           {run.ports.length > 0 ? (
             <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-mono-code text-[11px] text-emerald-700 dark:text-emerald-300">

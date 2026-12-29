@@ -12,13 +12,13 @@
  * @module core/runner
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readdir, readFile, stat, unlink } from 'node:fs/promises'
 import * as os from 'node:os'
 import { basename, delimiter, join, resolve } from 'node:path'
 import type { ManagedProcess, PortOwnerInfo } from '../supervisor/platform.ts'
 import type { ProcessSupervisor, ReconcileReport } from '../supervisor/index.ts'
-import { loadProjectEnvOverrides } from './env.ts'
+import { loadProjectEnvOverrides, sanitizeEnvMap } from './env.ts'
 import {
   DEFAULT_RING_BYTES_PER_STREAM,
   RunLogStream,
@@ -28,7 +28,7 @@ import {
   type LogManager,
 } from './logs.ts'
 import type { MiseManager } from './mise.ts'
-import type { RuntimeManager } from './runtime.ts'
+import { sanitizeToolVersions, type RuntimeManager } from './runtime.ts'
 import { findProjectByQuery, type WorkspaceScanner } from './scanner.ts'
 import type { PrunStore } from './store.ts'
 import {
@@ -46,6 +46,7 @@ import { IGNORED_DIRECTORIES } from './toolchains/types.ts'
 import type {
   GlobalOverview,
   LogChunk,
+  PersistedAdHocSpec,
   ProjectDescriptor,
   ProjectKind,
   ProjectTask,
@@ -104,6 +105,44 @@ export interface StartProjectOptions {
   readonly skipDirectPrebuild?: boolean
 }
 
+/** 无项目自由命令启动参数（无人值守模式 / AI MCP 直跑服务）。 */
+export interface StartCommandOptions {
+  /** 要执行的 Shell 命令字符串（与 `argv` 二选一）。 */
+  readonly command?: string
+  /** 直接执行的命令向量（不经 Shell 包装，与 `command` 二选一）。 */
+  readonly argv?: readonly string[]
+  /** 工作目录（默认当前进程工作目录；不登记工作区、不扫描项目）。 */
+  readonly cwd?: string
+  /** 自定义服务名称（省略时从命令自动推导）。 */
+  readonly name?: string
+  /** 任务模式：`'service'`（默认，常驻服务）或 `'oneshot'`（一次性命令）。 */
+  readonly mode?: TaskMode
+  /** 可选自定义环境变量键值对。 */
+  readonly env?: Readonly<Record<string, string>>
+  /** 可选 `.env` 文件路径（相对 `cwd` 或绝对路径）。 */
+  readonly envFile?: string
+  /** 可选运行环境版本覆盖（如 `{ node: '20', java: '21' }`）。 */
+  readonly toolVersions?: Readonly<Record<string, string>>
+  /** 是否等待进入 `running` 就绪态或终态后再返回（默认 `false`）。 */
+  readonly waitReady?: boolean
+  /** `waitReady` 最大等待秒数（默认 30 秒）。 */
+  readonly waitTimeoutSec?: number
+  /** 内部复用标识（重启/再启动时保留同一服务历史轨迹）。 */
+  readonly serviceKey?: string
+}
+
+/** 内部保存的无项目完整启动规格（含内存环境变量）。 */
+interface InternalAdHocSpec {
+  readonly command?: string
+  readonly argv?: readonly string[]
+  readonly cwd: string
+  readonly name: string
+  readonly mode: TaskMode
+  readonly env?: Readonly<Record<string, string>>
+  readonly envFile?: string
+  readonly toolVersions?: Readonly<Record<string, string>>
+}
+
 /** 运行器构造选项。 */
 export interface ServiceRunnerOptions {
   readonly supervisor: ProcessSupervisor
@@ -160,6 +199,8 @@ interface InternalRun {
   logStream: RunLogStream | null
   portProbeCancel: (() => void) | null
   readyGraceTimer: ReturnType<typeof setTimeout> | null
+  adHoc: boolean
+  adHocSpec?: InternalAdHocSpec
 }
 
 /**
@@ -178,6 +219,7 @@ export class ServiceRunner {
   private readonly ringBytesPerStream: number
 
   private readonly runs = new Map<string, InternalRun>()
+  private readonly adHocEnvCache = new Map<string, Readonly<Record<string, string>>>()
   private readonly listeners = new Set<(event: PrunEvent) => void>()
 
   /**
@@ -321,6 +363,43 @@ export class ServiceRunner {
   }
 
   /**
+   * 按 `runId`（支持前缀）或服务名称查找运行记录（优先活跃运行，其次按需回落至历史记录）。
+   *
+   * @param query `runId`、前缀或服务名称
+   * @param options.includeFinished 是否包含已结束/历史运行（默认 `false`）
+   * @returns 匹配的运行快照或 `null`
+   */
+  async findRunByQuery(
+    query: string,
+    options: { includeFinished?: boolean } = {},
+  ): Promise<RunSnapshot | null> {
+    const trimmed = query.trim()
+    if (trimmed.length === 0) return null
+    const lower = trimmed.toLowerCase()
+
+    const active = this.listActiveRuns()
+    const matchIn = (list: readonly RunSnapshot[]): RunSnapshot | undefined =>
+      list.find((r) => r.id === trimmed)
+      ?? list.find((r) => r.id.startsWith(trimmed))
+      ?? list.find((r) => r.projectName.toLowerCase() === lower)
+      ?? list.find((r) => r.projectName.toLowerCase().includes(lower))
+
+    const activeHit = matchIn(active)
+    if (activeHit !== undefined) return activeHit
+    if (options.includeFinished !== true) return null
+
+    const liveFinished = [...this.runs.values()]
+      .filter((r) => !isActiveStatus(r.status))
+      .map(toPublicRun)
+    const liveIds = new Set(liveFinished.map((r) => r.id))
+    const history = (await this.logs.loadHistory()).filter((item) => !liveIds.has(item.id))
+    const allFinished = [...liveFinished, ...history].sort(
+      (a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt),
+    )
+    return matchIn(allFinished) ?? null
+  }
+
+  /**
    * 启动一个项目的指定任务（支持 350ms 瞬时失败捕获与可选 `waitReady` 等待）。
    *
    * @param options 启动参数
@@ -438,6 +517,7 @@ export class ServiceRunner {
       logStream: null,
       portProbeCancel: null,
       readyGraceTimer: null,
+      adHoc: false,
     }
 
     const logStream = new RunLogStream({
@@ -620,6 +700,313 @@ export class ServiceRunner {
   }
 
   /**
+   * 直接启动一条无项目归属的自由服务或命令（用于无人值守模式 / AI MCP 直跑）。
+   *
+   * 不登记工作区、不扫描工程文件；完整享有进程组隔离、端口探测、实时日志流与一键重启能力。
+   *
+   * @param options 命令、工作目录、可选名称/环境变量与等待选项
+   * @returns 启动后的运行快照
+   */
+  async startCommand(options: StartCommandOptions): Promise<RunSnapshot> {
+    const rawCommand = typeof options.command === 'string' ? options.command.trim() : ''
+    const cleanArgv = Array.isArray(options.argv)
+      ? options.argv.map((part) => String(part)).filter((part) => part.length > 0)
+      : []
+
+    if (rawCommand.length === 0 && cleanArgv.length === 0) {
+      throw new RunnerError(400, 'invalid-command', '必须提供非空的 `command` 字符串或 `argv` 命令数组')
+    }
+    if (rawCommand.includes('\0') || cleanArgv.some((part) => part.includes('\0'))) {
+      throw new RunnerError(400, 'invalid-command', '启动命令包含非法空字符')
+    }
+
+    const rawCwd = typeof options.cwd === 'string' && options.cwd.trim().length > 0
+      ? options.cwd.trim()
+      : process.cwd()
+    const runCwd = resolve(rawCwd)
+    const cwdInfo = await stat(runCwd).catch(() => null)
+    if (cwdInfo === null || !cwdInfo.isDirectory()) {
+      throw new RunnerError(400, 'invalid-cwd', `工作目录不存在或不是有效目录：${runCwd}`)
+    }
+
+    const mode: TaskMode = options.mode === 'oneshot' ? 'oneshot' : 'service'
+    const displayCommand = rawCommand.length > 0 ? rawCommand : cleanArgv.join(' ')
+    const name = typeof options.name === 'string' && options.name.trim().length > 0
+      ? options.name.trim().slice(0, 80)
+      : deriveAdHocName(displayCommand, cleanArgv, runCwd)
+    const cleanEnv = options.env !== undefined ? sanitizeEnvMap(options.env) : {}
+    const cleanEnvFile = typeof options.envFile === 'string' && options.envFile.trim().length > 0
+      ? options.envFile.trim()
+      : undefined
+    const cleanToolVersions = options.toolVersions !== undefined
+      ? sanitizeToolVersions(options.toolVersions)
+      : {}
+
+    const serviceKey = typeof options.serviceKey === 'string' && options.serviceKey.trim().length > 0
+      ? options.serviceKey.trim()
+      : buildAdHocServiceKey(name, runCwd, displayCommand)
+
+    // 同标识长驻服务已活跃时幂等返回，避免重复拉起造成端口冲突。
+    if (mode === 'service') {
+      const existing = [...this.runs.values()].find(
+        (run) => isActiveStatus(run.status)
+          && run.adHoc
+          && run.projectId === serviceKey
+          && run.taskMode === 'service',
+      )
+      if (existing !== undefined) {
+        return toPublicRun(existing)
+      }
+    }
+
+    let envOverrides: Record<string, string> = {}
+    if (cleanEnvFile !== undefined || Object.keys(cleanEnv).length > 0) {
+      try {
+        envOverrides = await loadProjectEnvOverrides({
+          projectDir: runCwd,
+          launchCwd: runCwd,
+          envFile: cleanEnvFile,
+          env: cleanEnv,
+        })
+      } catch (error) {
+        throw new RunnerError(400, 'invalid-env-file', errorMessage(error))
+      }
+    }
+
+    const runId = randomUUID()
+    const startedAt = Date.now()
+    const logFile = this.logs.allocateLogFile(runId, name, startedAt)
+
+    const adHocSpec: InternalAdHocSpec = {
+      ...(rawCommand.length > 0 ? { command: rawCommand } : {}),
+      ...(cleanArgv.length > 0 ? { argv: cleanArgv } : {}),
+      cwd: runCwd,
+      name,
+      mode,
+      ...(Object.keys(cleanEnv).length > 0 ? { env: cleanEnv } : {}),
+      ...(cleanEnvFile !== undefined ? { envFile: cleanEnvFile } : {}),
+      ...(Object.keys(cleanToolVersions).length > 0 ? { toolVersions: cleanToolVersions } : {}),
+    }
+
+    const run: InternalRun = {
+      id: runId,
+      root: runCwd,
+      projectId: serviceKey,
+      projectName: name,
+      kind: 'command',
+      group: '',
+      taskId: mode === 'oneshot' ? 'oneshot' : 'command',
+      taskLabel: mode === 'oneshot' ? '一次性命令' : '托管服务',
+      taskMode: mode,
+      command: displayCommand,
+      cwd: runCwd,
+      status: 'starting',
+      pid: null,
+      pgid: null,
+      ports: [],
+      url: null,
+      startedAt,
+      readyAt: null,
+      endedAt: null,
+      exitCode: null,
+      signal: null,
+      stopping: false,
+      error: null,
+      errorSummary: null,
+      errorKind: null,
+      portConflict: null,
+      leftover: false,
+      logFile,
+      handle: null,
+      prebuildHandle: null,
+      prebuildRunId: null,
+      prebuildActive: false,
+      tempFiles: [],
+      logStream: null,
+      portProbeCancel: null,
+      readyGraceTimer: null,
+      adHoc: true,
+      adHocSpec,
+    }
+
+    const logStream = new RunLogStream({
+      runId,
+      logFile,
+      maxBytesPerStream: this.ringBytesPerStream,
+      onFlushedBatch: (chunks) => {
+        this.handleLogBatch(run, chunks)
+      },
+    })
+    run.logStream = logStream
+    this.runs.set(runId, run)
+    if (Object.keys(cleanEnv).length > 0) {
+      this.rememberAdHocEnv(runId, cleanEnv)
+    }
+
+    const encoder = new TextEncoder()
+    let runtimeEnv: Record<string, string> | undefined
+    try {
+      if (this.runtime !== undefined) {
+        const hasVersionOverrides = Object.keys(cleanToolVersions).length > 0
+        const resolvedRt = await this.runtime.resolveRuntimeEnv({
+          cwd: runCwd,
+          projectToolVersions: hasVersionOverrides ? cleanToolVersions : undefined,
+          autoInstall: hasVersionOverrides,
+          strict: hasVersionOverrides,
+          onInstallOutput: (chunk) => logStream.pushBytes('o', encoder.encode(chunk)),
+        })
+        runtimeEnv = resolvedRt.env
+      } else {
+        runtimeEnv = await this.mise.getRuntimeEnv(runCwd)
+      }
+    } catch (error) {
+      const msg = errorMessage(error)
+      run.endedAt = Date.now()
+      run.status = 'failed'
+      run.error = msg
+      run.errorSummary = msg
+      run.errorKind = 'spawn'
+      await logStream.close()
+      this.runs.delete(runId)
+      throw new RunnerError(409, 'runtime-missing', msg)
+    }
+
+    const spawnEnv: Record<string, string> = {
+      ...(runtimeEnv ?? {}),
+      ...envOverrides,
+    }
+
+    let spawnArgv: string[]
+    if (cleanArgv.length > 0) {
+      const executable = this.mise.resolveExecutable(cleanArgv[0]!, spawnEnv)
+      if (executable === null) {
+        const msg = `找不到可执行文件：${cleanArgv[0]!}`
+        run.endedAt = Date.now()
+        run.status = 'failed'
+        run.error = msg
+        run.errorSummary = msg
+        run.errorKind = 'spawn'
+        await logStream.close()
+        this.runs.delete(runId)
+        throw new RunnerError(409, 'toolchain-missing', msg, { command: cleanArgv[0] })
+      }
+      spawnArgv = [executable, ...cleanArgv.slice(1)]
+    } else if (this.supervisor.adapter.platform === 'win32') {
+      const cmdExe = this.mise.resolveExecutable('cmd.exe', spawnEnv) ?? 'cmd.exe'
+      spawnArgv = [cmdExe, '/d', '/s', '/c', rawCommand]
+    } else {
+      const shellExe = this.mise.resolveExecutable('bash', spawnEnv)
+        ?? this.mise.resolveExecutable('sh', spawnEnv)
+      if (shellExe === null) {
+        const msg = '找不到可用的 Shell（bash / sh）执行命令'
+        run.endedAt = Date.now()
+        run.status = 'failed'
+        run.error = msg
+        run.errorSummary = msg
+        run.errorKind = 'spawn'
+        await logStream.close()
+        this.runs.delete(runId)
+        throw new RunnerError(409, 'toolchain-missing', msg, { command: 'sh' })
+      }
+      spawnArgv = [shellExe, '-c', rawCommand]
+    }
+
+    let handle: ManagedProcess
+    try {
+      handle = await this.supervisor.spawn({
+        runId,
+        argv: spawnArgv,
+        cwd: runCwd,
+        env: spawnEnv,
+        root: runCwd,
+        projectId: serviceKey,
+        projectName: name,
+        taskId: run.taskId,
+        command: displayCommand,
+        onStdout: (chunk) => logStream.pushBytes('o', chunk),
+        onStderr: (chunk) => logStream.pushBytes('e', chunk),
+      })
+    } catch (error) {
+      const msg = errorMessage(error)
+      run.endedAt = Date.now()
+      run.status = 'failed'
+      run.error = msg
+      run.errorSummary = msg
+      run.errorKind = 'spawn'
+      await logStream.close()
+      this.runs.delete(runId)
+      throw new RunnerError(500, 'spawn-failed', `启动 ${name} 失败：${msg}`)
+    }
+
+    run.handle = handle
+    run.pid = handle.pid
+    run.pgid = handle.pgid
+    this.emitRunUpdate(run)
+
+    const completion = handle.done.then(async (outcome) => {
+      this.stopProbes(run)
+      await logStream.close()
+
+      run.endedAt = Date.now()
+      run.exitCode = outcome.exitCode
+      run.signal = outcome.signal
+      if (outcome.error !== undefined) {
+        run.error = outcome.error
+      }
+      run.status = run.stopping
+        ? 'stopped'
+        : outcome.exitCode === 0
+          ? 'exited'
+          : 'failed'
+
+      const plainText = logStream.getBufferedPlainText()
+      const detectedUrl = extractLocalUrl(plainText)
+      if (detectedUrl !== null) run.url = detectedUrl
+
+      if (run.status === 'failed') {
+        const diag = await diagnoseFailure(plainText, this.supervisor.adapter)
+        run.errorKind = diag.kind ?? (outcome.error ? 'spawn' : 'error')
+        run.errorSummary = diag.summary ?? outcome.error ?? `进程异常退出（退出码 ${outcome.exitCode ?? '-'}）`
+        run.portConflict = diag.portOwner
+      }
+
+      this.pruneMemoryRuns()
+      this.emitRunUpdate(run)
+      await this.logs.recordHistory(toPublicRun(run))
+    })
+
+    const earlyOutcome = await Promise.race([
+      completion.then(() => 'exited' as const),
+      Bun.sleep(EARLY_CRASH_WINDOW_MS).then(() => 'still-alive' as const),
+    ])
+
+    if (earlyOutcome === 'exited') {
+      if (run.status === 'failed') {
+        throw new RunnerError(
+          500,
+          'start-failed',
+          `${name} 启动后立即失败：${run.errorSummary ?? run.error ?? '未知错误'}`,
+          { run: toPublicRun(run) },
+        )
+      }
+      return toPublicRun(run)
+    }
+
+    if (run.taskMode === 'oneshot') {
+      this.markRunning(run)
+    } else {
+      this.startServiceReadinessProbe(run)
+    }
+
+    if (options.waitReady === true) {
+      const timeoutMs = Math.max(1000, Math.min(300_000, (options.waitTimeoutSec ?? 30) * 1000))
+      await this.waitForRunReady(run, timeoutMs)
+    }
+
+    return toPublicRun(run)
+  }
+
+  /**
    * 停止指定运行实例（进入 `stopping` → 终止整棵进程树与逃逸子进程 → 确认退出）。
    *
    * @param runId 运行 ID
@@ -708,6 +1095,25 @@ export class ServiceRunner {
       }
     }
 
+    if (live?.adHoc === true || existing.adHoc === true) {
+      const spec = live?.adHocSpec
+      const cachedEnv = spec?.env ?? this.adHocEnvCache.get(existing.id)
+      const persistedSpec = existing.launchSpec
+      return this.startCommand({
+        command: spec?.command ?? persistedSpec?.command ?? (persistedSpec?.argv ? undefined : existing.command),
+        argv: spec?.argv ?? persistedSpec?.argv,
+        cwd: spec?.cwd ?? existing.cwd,
+        name: spec?.name ?? existing.projectName,
+        mode: spec?.mode ?? existing.taskMode,
+        env: cachedEnv,
+        envFile: spec?.envFile ?? persistedSpec?.envFile,
+        toolVersions: spec?.toolVersions ?? persistedSpec?.toolVersions,
+        serviceKey: existing.projectId,
+        waitReady: options.waitReady,
+        waitTimeoutSec: options.waitTimeoutSec,
+      })
+    }
+
     return this.startProject({
       root: existing.root,
       projectId: existing.projectId,
@@ -746,6 +1152,10 @@ export class ServiceRunner {
       const scans = new Map<string, Awaited<ReturnType<WorkspaceScanner['scan']>>>()
       queue = []
       for (const run of targets) {
+        if (run.adHoc) {
+          queue.push(run)
+          continue
+        }
         let scan = scans.get(run.root)
         if (scan === undefined) {
           scan = await this.scanner.scan(run.root)
@@ -1555,6 +1965,16 @@ export class ServiceRunner {
       this.runs.delete(old.id)
     }
   }
+
+  private rememberAdHocEnv(runId: string, env: Readonly<Record<string, string>>): void {
+    this.adHocEnvCache.set(runId, { ...env })
+    if (this.adHocEnvCache.size > 200) {
+      const oldestKey = this.adHocEnvCache.keys().next().value
+      if (oldestKey !== undefined) {
+        this.adHocEnvCache.delete(oldestKey)
+      }
+    }
+  }
 }
 
 /**
@@ -1628,6 +2048,21 @@ function isActiveStatus(status: RunStatus): boolean {
 }
 
 function toPublicRun(run: InternalRun): RunSnapshot {
+  let launchSpec: PersistedAdHocSpec | undefined
+  if (run.adHoc && run.adHocSpec !== undefined) {
+    const spec = run.adHocSpec
+    const envKeys = spec.env !== undefined ? Object.keys(spec.env) : []
+    launchSpec = {
+      ...(spec.command !== undefined ? { command: spec.command } : {}),
+      ...(spec.argv !== undefined ? { argv: [...spec.argv] } : {}),
+      ...(spec.envFile !== undefined ? { envFile: spec.envFile } : {}),
+      ...(spec.toolVersions !== undefined && Object.keys(spec.toolVersions).length > 0
+        ? { toolVersions: { ...spec.toolVersions } }
+        : {}),
+      ...(envKeys.length > 0 ? { envKeys } : {}),
+    }
+  }
+
   return {
     id: run.id,
     root: run.root,
@@ -1659,7 +2094,34 @@ function toPublicRun(run: InternalRun): RunSnapshot {
     leftover: run.leftover,
     logFile: run.logFile,
     persisted: false,
+    ...(run.adHoc ? { adHoc: true } : {}),
+    ...(launchSpec !== undefined ? { launchSpec } : {}),
   }
+}
+
+function buildAdHocServiceKey(name: string, cwd: string, command: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32) || 'service'
+  const hash = createHash('sha256').update(`${cwd}\0${name}\0${command}`).digest('hex').slice(0, 10)
+  return `adhoc:${slug}:${hash}`
+}
+
+function deriveAdHocName(command: string, argv: readonly string[], cwd: string): string {
+  const tokens = argv.length > 0
+    ? argv
+    : command.trim().split(/\s+/).filter((t) => t.length > 0)
+  const first = tokens[0]
+  if (first === undefined) return basename(cwd) || 'service'
+  const bin = basename(first).replace(/\.(exe|cmd|bat|sh)$/i, '')
+  const second = tokens[1]
+  if (second !== undefined && !second.startsWith('-') && second.length <= 32) {
+    const secondShort = second.includes('/') || second.includes('\\') ? basename(second) : second
+    return `${bin} ${secondShort}`.slice(0, 60)
+  }
+  return (bin.length > 0 ? bin : basename(cwd) || 'service').slice(0, 60)
 }
 
 function errorMessage(error: unknown): string {

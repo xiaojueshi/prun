@@ -14,6 +14,7 @@ import type { PrunPaths } from '../shared/paths.ts'
 import { sanitizeEnvMap } from './env.ts'
 import { sanitizeToolVersions } from './runtime.ts'
 import type {
+  DaemonMode,
   LaunchFrom,
   MavenRunMode,
   OrchestrationItem,
@@ -38,6 +39,7 @@ const HASH_LENGTH = 16
  */
 export class PrunStore {
   private readonly paths: PrunPaths
+  private daemonModeCache: DaemonMode | null = null
   private workspacesCache: WorkspaceRecord[] | null = null
   private readonly settingsCache = new Map<string, Record<string, ProjectSetting>>()
   private readonly orchestrationsCache = new Map<string, OrchestrationRecord[]>()
@@ -50,6 +52,63 @@ export class PrunStore {
    */
   constructor(paths: PrunPaths) {
     this.paths = paths
+  }
+
+  // ---------------------------------------------------------------- 全局守护进程配置
+
+  /**
+   * 读取持久化的守护进程运行模式（默认 `'standard'`）。
+   *
+   * @returns 当前保存的模式
+   */
+  async getDaemonMode(): Promise<DaemonMode> {
+    if (this.daemonModeCache !== null) return this.daemonModeCache
+    let mode: DaemonMode = 'standard'
+    try {
+      const text = await readFile(this.paths.config, 'utf8')
+      const parsed = JSON.parse(text) as { mode?: unknown }
+      if (parsed?.mode === 'unattended' || parsed?.mode === 'standard') {
+        mode = parsed.mode
+      }
+    } catch {
+      mode = 'standard'
+    }
+    this.daemonModeCache = mode
+    return mode
+  }
+
+  /**
+   * 持久化保存守护进程运行模式（`standard` 或 `unattended`）。
+   *
+   * @param mode 目标模式
+   * @returns 保存后的模式
+   */
+  async setDaemonMode(mode: DaemonMode): Promise<DaemonMode> {
+    const normalized: DaemonMode = mode === 'unattended' ? 'unattended' : 'standard'
+    await this.enqueueWrite(this.paths.config, async () => {
+      let existing: Record<string, unknown> = {}
+      try {
+        const text = await readFile(this.paths.config, 'utf8')
+        const parsed = JSON.parse(text) as unknown
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          existing = parsed as Record<string, unknown>
+        }
+      } catch {
+        existing = {}
+      }
+      await writeJsonAtomic(
+        this.paths.config,
+        {
+          ...existing,
+          version: 1,
+          mode: normalized,
+          updatedAt: Date.now(),
+        },
+        0o600,
+      )
+      this.daemonModeCache = normalized
+    })
+    return normalized
   }
 
   // ---------------------------------------------------------------- 工作区注册表

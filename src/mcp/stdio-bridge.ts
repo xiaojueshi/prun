@@ -14,8 +14,10 @@ import { DaemonClient, type DaemonClientOptions } from '../daemon/client.ts'
 
 /** stdio 桥接启动选项。 */
 export interface StdioBridgeOptions extends DaemonClientOptions {
-  /** 可选默认工作区目录，默认取当前桥接进程的 `process.cwd()`。 */
+  /** 可选默认工作区/工作目录，默认取当前桥接进程的 `process.cwd()`。 */
   readonly defaultRoot?: string
+  /** 是否显式以无人值守模式连接（无项目概念，仅暴露 `service_*` 工具）。 */
+  readonly unattended?: boolean
 }
 
 /**
@@ -26,6 +28,7 @@ export interface StdioBridgeOptions extends DaemonClientOptions {
  */
 export async function runStdioMcpBridge(options: StdioBridgeOptions = {}): Promise<void> {
   const defaultRoot = options.defaultRoot ?? process.cwd()
+  const unattended = options.unattended === true
   const client = new DaemonClient(options)
   const baseUrl = await client.ensureRunning()
   const endpoint = `${baseUrl}/mcp`
@@ -65,6 +68,9 @@ export async function runStdioMcpBridge(options: StdioBridgeOptions = {}): Promi
       headers.set('content-type', 'application/json')
       headers.set('accept', 'application/json, text/event-stream')
       headers.set('x-prun-default-root', defaultRoot)
+      if (unattended) {
+        headers.set('x-prun-mode', 'unattended')
+      }
 
       const res = await fetch(endpoint, {
         method: 'POST',

@@ -1,5 +1,6 @@
 /** 前端视图共享类型定义（与后端 Core/Daemon API 保持严格一致）。 */
 
+export type DaemonMode = 'standard' | 'unattended'
 export type ProjectRole = 'service' | 'library' | 'aggregator' | 'monorepo' | 'broken'
 export type TaskMode = 'service' | 'oneshot'
 export type RunStatus = 'idle' | 'starting' | 'running' | 'stopping' | 'stopped' | 'exited' | 'failed'
@@ -92,6 +93,14 @@ export interface ProjectTask {
   strategy?: 'maven-direct'
 }
 
+export interface PersistedAdHocSpec {
+  command?: string
+  argv?: string[]
+  envFile?: string
+  toolVersions?: Record<string, string>
+  envKeys?: string[]
+}
+
 export interface RunSnapshot {
   id: string
   root: string
@@ -123,6 +132,8 @@ export interface RunSnapshot {
   leftover: boolean
   logFile: string | null
   persisted: boolean
+  adHoc?: boolean
+  launchSpec?: PersistedAdHocSpec
 }
 
 export interface ProjectDescriptor {
@@ -186,6 +197,7 @@ export interface AuthStatus {
   lanEnabled: boolean
   lanUrls: string[]
   version: string
+  mode?: DaemonMode
 }
 
 export interface GlobalOverview {
@@ -211,6 +223,7 @@ export interface GlobalOverview {
 
 export interface FullStateSnapshot {
   now: number
+  mode: DaemonMode
   workspaces: WorkspaceRecord[]
   workspace: {
     root: string
@@ -264,4 +277,5 @@ export type PrunEvent =
   | { type: 'workspaces:updated'; workspaces: WorkspaceRecord[] }
   | { type: 'orchestrations:updated'; root: string }
   | { type: 'tools:updated'; dir: string }
+  | { type: 'mode:updated'; mode: DaemonMode }
   | { type: 'heartbeat'; now: number }

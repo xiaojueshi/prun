@@ -1,13 +1,12 @@
 /**
- * `prun` MCP 6 大核心工具定义（复用于 Streamable HTTP `/mcp` 与 stdio 桥接）。
+ * `prun` MCP 工具定义（复用于 Streamable HTTP `/mcp` 与 stdio 桥接）。
  *
- * 工具集：
- * 1. `project_runner_list`
- * 2. `project_runner_start`
- * 3. `project_runner_stop`
- * 4. `project_runner_restart`
- * 5. `project_runner_logs`
- * 6. `project_runner_orchestration`
+ * 按守护进程运行模式自动切换工具集：
+ * - 标准模式（`standard`，6 个工作区/项目工具）：
+ *   `project_runner_list` / `project_runner_start` / `project_runner_stop` /
+ *   `project_runner_restart` / `project_runner_logs` / `project_runner_orchestration`
+ * - 无人值守模式（`unattended`，5 个无项目直跑服务工具）：
+ *   `service_list` / `service_start` / `service_stop` / `service_restart` / `service_logs`
  *
  * @module mcp/tools
  */
@@ -16,28 +15,39 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { resolve } from 'node:path'
 import { z } from 'zod'
 import { findProjectByQuery, type PrunCore } from '../core/index.ts'
-import type { RunSnapshot } from '../core/types.ts'
+import type { DaemonMode, RunSnapshot } from '../core/types.ts'
 import { PRUN_VERSION } from '../shared/version.ts'
 
 /** MCP 工具注册上下文。 */
 export interface McpToolContext {
   readonly core: PrunCore
-  /** 可选默认工作区目录（例如由 `prun mcp` stdio 桥接透传的调用端 `cwd`）。 */
+  /** 可选默认工作区/工作目录（例如由 `prun mcp` stdio 桥接透传的调用端 `cwd`）。 */
   readonly defaultRoot?: string
+  /** 显式指定工具集模式；省略时跟随 `core.getMode()`。 */
+  readonly mode?: DaemonMode
 }
 
 /**
- * 创建并注册 6 个标准 `prun` 工具的 {@link McpServer} 实例。
+ * 创建并注册 `prun` 工具集的 {@link McpServer} 实例。
  *
- * @param context 工具运行上下文（核心引擎与可选默认工作区）
- * @returns 已注册全部工具的 `McpServer`
+ * 无人值守模式下仅注册无项目概念的 5 个 `service_*` 工具；
+ * 标准模式下注册完整的 6 个 `project_runner_*` 工具。
+ *
+ * @param context 工具运行上下文（核心引擎、可选默认目录与模式）
+ * @returns 已注册对应模式工具的 `McpServer`
  */
 export function createPrunMcpServer(context: McpToolContext): McpServer {
   const { core, defaultRoot } = context
+  const mode: DaemonMode = context.mode ?? core.getMode()
   const server = new McpServer({
     name: 'prun',
     version: PRUN_VERSION,
   })
+
+  if (mode === 'unattended') {
+    registerUnattendedTools(server, core, defaultRoot)
+    return server
+  }
 
   /** 解析工作区路径：显式 `root` > `defaultRoot` > 唯一已登记工作区；多工作区无上下文时提示列出。 */
   const resolveWorkspaceRoot = async (requested?: string): Promise<string> => {
@@ -414,6 +424,247 @@ export function createPrunMcpServer(context: McpToolContext): McpServer {
   )
 
   return server
+}
+
+/**
+ * 注册无人值守模式下的 5 个无项目服务管理工具：
+ * `service_list` / `service_start` / `service_stop` / `service_restart` / `service_logs`。
+ */
+function registerUnattendedTools(
+  server: McpServer,
+  core: PrunCore,
+  defaultCwd?: string,
+): void {
+  const resolveTargetCwd = (requested?: string): string => {
+    if (typeof requested === 'string' && requested.trim().length > 0) {
+      return resolve(requested.trim())
+    }
+    if (typeof defaultCwd === 'string' && defaultCwd.trim().length > 0) {
+      return resolve(defaultCwd.trim())
+    }
+    return process.cwd()
+  }
+
+  // 1. service_list
+  server.registerTool(
+    'service_list',
+    {
+      title: '列出托管服务与历史运行',
+      description:
+        'List all running services and recent finished runs managed by prun in unattended mode (no workspace or project discovery). Call this FIRST to inspect active services, runIds, ports, URLs, and statuses.',
+      inputSchema: {
+        includeFinished: z.boolean().optional().describe('是否附带最近已结束的历史运行记录（默认 true）'),
+      },
+    },
+    async ({ includeFinished }) => {
+      const overview = await core.runner.buildOverview()
+      const lines: string[] = [
+        `无人值守模式：当前 ${overview.running.length} 个活跃服务，${overview.finished.length} 条近期历史`,
+      ]
+
+      if (overview.running.length === 0) {
+        lines.push('运行中服务：无（可调用 service_start 直接运行任意命令）')
+      } else {
+        lines.push('\n运行中服务：')
+        for (const run of overview.running) {
+          const elapsedSec = Math.max(0, Math.round((Date.now() - run.startedAt) / 1000))
+          const ports = run.ports.length > 0 ? ` ports=[${run.ports.join(',')}]` : ''
+          const url = run.url !== null ? ` url=${run.url}` : ''
+          lines.push(
+            `- ${run.projectName} status=${run.status} runId=${run.id} pid=${run.pid ?? '-'} mode=${run.taskMode} 已运行=${elapsedSec}s${ports}${url}\n  cwd=${run.cwd} cmd=${run.command}`,
+          )
+        }
+      }
+
+      if (includeFinished !== false && overview.finished.length > 0) {
+        lines.push('\n最近已结束：')
+        for (const run of overview.finished.slice(0, 15)) {
+          const exitPart = run.exitCode !== null ? ` exit=${run.exitCode}` : ''
+          const errPart = run.errorSummary !== null ? ` error=${run.errorSummary}` : ''
+          lines.push(
+            `- ${run.projectName} status=${run.status}${exitPart} runId=${run.id} cwd=${run.cwd} cmd=${run.command}${errPart}`,
+          )
+        }
+      }
+
+      return textResult(lines.join('\n'))
+    },
+  )
+
+  // 2. service_start
+  server.registerTool(
+    'service_start',
+    {
+      title: '启动自定义服务或命令',
+      description:
+        'Start a local service or command directly through prun in unattended mode (no project concept; never run long-lived servers directly in bash). Supports custom command/argv, cwd, name, env, envFile, runtime versions, and waitReady.',
+      inputSchema: {
+        command: z
+          .string()
+          .optional()
+          .describe('Shell 命令字符串（如 "npm run dev"、"python3 app.py"、"go run ."），与 argv 二选一'),
+        argv: z
+          .array(z.string().min(1))
+          .min(1)
+          .optional()
+          .describe('直接执行的命令向量（不经过 Shell，如 ["node", "server.js"]），与 command 二选一'),
+        cwd: z.string().optional().describe('启动工作目录路径；省略时默认使用调用方当前工作目录'),
+        name: z.string().optional().describe('服务展示名（如 "api-server"、"web"）；省略时自动从命令推导'),
+        mode: z
+          .enum(['service', 'oneshot'])
+          .optional()
+          .describe('运行模式：service（默认，长驻服务）或 oneshot（一次性命令）'),
+        env: z.record(z.string(), z.string()).optional().describe('可选自定义环境变量键值对'),
+        envFile: z.string().optional().describe('可选 .env 文件路径（相对 cwd 或绝对路径）'),
+        toolVersions: z
+          .record(z.string(), z.string())
+          .optional()
+          .describe('可选运行环境版本覆盖（如 { "node": "20", "java": "21" }）'),
+        waitReady: z.boolean().optional().describe('是否等待进入 running 就绪态（或退出）再返回，默认 false'),
+        waitTimeoutSec: z.number().int().min(1).max(300).optional().describe('waitReady 最长等待秒数，默认 30'),
+      },
+    },
+    async ({ command, argv, cwd, name, mode, env, envFile, toolVersions, waitReady, waitTimeoutSec }) => {
+      const run = await core.runner.startCommand({
+        command,
+        argv,
+        cwd: resolveTargetCwd(cwd),
+        name,
+        mode,
+        env,
+        envFile,
+        toolVersions,
+        waitReady,
+        waitTimeoutSec,
+      })
+      return textResult(formatAdHocRunSummary('已启动', run))
+    },
+  )
+
+  // 3. service_stop
+  server.registerTool(
+    'service_stop',
+    {
+      title: '停止托管服务',
+      description:
+        'Stop a running service by runId or service name, or stop all currently running services (all=true). Automatically terminates the entire process tree.',
+      inputSchema: {
+        run: z.string().optional().describe('运行实例 ID（runId 或前缀）'),
+        name: z.string().optional().describe('服务名称（支持精确或模糊匹配活跃服务）'),
+        all: z.boolean().optional().describe('停止当前全部活跃服务'),
+      },
+    },
+    async ({ run, name, all }) => {
+      if (all === true) {
+        const stopped = await core.runner.stopAll(undefined)
+        return textResult(
+          stopped.length === 0
+            ? '当前没有运行中的服务。'
+            : `已停止全部 ${stopped.length} 个服务：${stopped.map((r) => `${r.projectName}(${r.status})`).join('、')}`,
+        )
+      }
+      const query = (run ?? name ?? '').trim()
+      if (query.length === 0) {
+        throw new Error('请至少提供 `run`、`name` 或 `all: true` 之一。')
+      }
+      const matched = await core.runner.findRunByQuery(query, { includeFinished: false })
+      if (matched === null) {
+        throw new Error(`找不到运行中的服务「${query}」`)
+      }
+      const stopped = await core.runner.stopRun(matched.id)
+      return textResult(formatAdHocRunSummary('已停止', stopped))
+    },
+  )
+
+  // 4. service_restart
+  server.registerTool(
+    'service_restart',
+    {
+      title: '重启或重新启动托管服务',
+      description:
+        'Restart a running service (or re-start a previously stopped/exited historical service) by runId or service name, or restart all active services (all=true).',
+      inputSchema: {
+        run: z.string().optional().describe('运行实例 ID（runId 或前缀）'),
+        name: z.string().optional().describe('服务名称（优先匹配活跃服务，否则匹配最近历史记录）'),
+        all: z.boolean().optional().describe('并发重启当前全部运行中的长驻服务（上限 4）'),
+        waitReady: z.boolean().optional().describe('单个重启时是否等待进入 running 就绪态'),
+        waitTimeoutSec: z.number().int().min(1).max(300).optional().describe('waitReady 最长等待秒数'),
+      },
+    },
+    async ({ run, name, all, waitReady, waitTimeoutSec }) => {
+      if (all === true) {
+        const res = await core.runner.restartAll(undefined, { changedOnly: false })
+        return textResult(formatBatchRestartResult('全部服务', res))
+      }
+      const query = (run ?? name ?? '').trim()
+      if (query.length === 0) {
+        throw new Error('请至少提供 `run`、`name` 或 `all: true` 之一。')
+      }
+      const matched = await core.runner.findRunByQuery(query, { includeFinished: true })
+      if (matched === null) {
+        throw new Error(`找不到匹配的服务运行记录「${query}」`)
+      }
+      const next = await core.runner.restartRun(matched.id, { waitReady, waitTimeoutSec })
+      return textResult(formatAdHocRunSummary('已重启', next))
+    },
+  )
+
+  // 5. service_logs
+  server.registerTool(
+    'service_logs',
+    {
+      title: '查看托管服务日志',
+      description:
+        'Read tail logs of a running or finished service by runId or service name, with failure summary and port conflict owner details.',
+      inputSchema: {
+        run: z.string().optional().describe('运行实例 ID（runId 或前缀）'),
+        name: z.string().optional().describe('服务名称（优先匹配活跃服务，否则匹配最近历史记录）'),
+        lines: z.number().int().min(1).max(2000).optional().describe('返回尾部行数，默认 80，最大 2000'),
+        stream: z.enum(['all', 'stdout', 'stderr']).optional().describe('日志流过滤：all / stdout / stderr'),
+      },
+    },
+    async ({ run, name, lines, stream }) => {
+      const query = (run ?? name ?? '').trim()
+      if (query.length === 0) {
+        throw new Error('请提供 `run` 或 `name` 参数之一。')
+      }
+      const matched = await core.runner.findRunByQuery(query, { includeFinished: true })
+      if (matched === null) {
+        throw new Error(`找不到匹配的服务运行记录「${query}」`)
+      }
+      const limit = lines ?? 80
+      const streamFilter = stream ?? 'all'
+      const { run: snapshot, chunks } = await core.runner.readRunLogChunks(matched.id)
+      const filtered = streamFilter === 'all'
+        ? chunks
+        : chunks.filter((c) => (streamFilter === 'stdout' ? c.s === 'o' : c.s === 'e'))
+      const body = core.logs.formatChunksAsText(filtered, { tailLines: limit, stripColors: true })
+      const header = [
+        `${snapshot.projectName} status=${snapshot.status} runId=${snapshot.id}`,
+        `cwd=${snapshot.cwd}`,
+        `cmd=${snapshot.command}`,
+        snapshot.url ? `url=${snapshot.url}` : null,
+        snapshot.errorSummary ? `error=${snapshot.errorSummary}` : null,
+      ].filter(Boolean).join(' · ')
+      return textResult(`${header}\n${body.length > 0 ? body : '(暂无输出)'}`)
+    },
+  )
+}
+
+function formatAdHocRunSummary(verb: string, run: RunSnapshot): string {
+  const details = [
+    `${verb} ${run.projectName}`,
+    `status=${run.status}`,
+    `runId=${run.id}`,
+    run.pid !== null ? `pid=${run.pid}` : null,
+    run.ports.length > 0 ? `ports=[${run.ports.join(',')}]` : null,
+    run.url !== null ? `url=${run.url}` : null,
+    `cwd=${run.cwd}`,
+    `cmd=${run.command}`,
+    run.errorSummary !== null ? `error=${run.errorSummary}` : null,
+    run.leftover ? '警告：可能仍有残留进程存活' : null,
+  ].filter(Boolean)
+  return details.join(' · ')
 }
 
 function textResult(text: string): { content: [{ type: 'text'; text: string }] } {

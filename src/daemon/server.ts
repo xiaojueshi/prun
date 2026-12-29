@@ -20,7 +20,7 @@ import { mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import * as os from 'node:os'
 import { dirname, join, parse, resolve } from 'node:path'
 import { PrunCore, RunnerError, type FullStateSnapshot } from '../core/index.ts'
-import type { PackageManagerId, PrunEvent, WorkspaceDefaultsPatch } from '../core/types.ts'
+import type { DaemonMode, PackageManagerId, PrunEvent, WorkspaceDefaultsPatch } from '../core/types.ts'
 import { EMBEDDED_UI_ASSETS } from '../generated/ui-assets.ts'
 import { createPrunMcpServer } from '../mcp/tools.ts'
 import {
@@ -60,6 +60,8 @@ export interface DaemonRuntimeMeta {
   readonly lanEnabled: boolean
   /** 本机局域网可访问地址列表（未开启局域网模式时为空数组）。 */
   readonly lanUrls: readonly string[]
+  /** 守护进程当前运行模式（`standard` 或 `unattended`）。 */
+  readonly mode: DaemonMode
 }
 
 /** 启动守护进程选项。 */
@@ -72,6 +74,10 @@ export interface StartDaemonOptions {
   readonly lan?: boolean
   /** 局域网模式下是否显式关闭强制 Token 鉴权（极少数受控内网场景使用，默认 `false`）。 */
   readonly lanNoAuth?: boolean
+  /** 是否以无人值守模式启动（无工作区/项目概念，MCP 仅暴露 `service_*` 工具）。 */
+  readonly unattended?: boolean
+  /** 显式指定初始运行模式（优先级高于 `unattended` 与持久化配置）。 */
+  readonly mode?: DaemonMode
   /** 可选额外允许的开发环境 Origin（仅本地联调 Vite dev server 时使用）。 */
   readonly devOrigin?: string
   /** 是否注册进程级 `SIGINT` / `SIGTERM` 优雅关闭钩子（测试内嵌启动时可设 `false`）。 */
@@ -109,11 +115,20 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
   const port = options.port ?? parsePortEnv(process.env.PRUN_PORT) ?? DEFAULT_DAEMON_PORT
   const lanNoAuth = options.lanNoAuth === true || parseBoolEnv(process.env.PRUN_LAN_NO_AUTH)
   const devOrigin = options.devOrigin ?? process.env.PRUN_DEV_ORIGIN ?? ''
+  const envMode = (process.env.PRUN_MODE ?? '').trim().toLowerCase()
+  const initialMode: DaemonMode | undefined = options.mode !== undefined
+    ? options.mode
+    : options.unattended === true || parseBoolEnv(process.env.PRUN_UNATTENDED)
+      ? 'unattended'
+      : envMode === 'unattended' || envMode === 'standard'
+        ? (envMode as DaemonMode)
+        : undefined
 
   const core = new PrunCore({
     prunHome: options.prunHome,
     stopGraceMs: options.stopGraceMs,
     readyGraceMs: options.readyGraceMs,
+    initialMode,
   })
 
   // 局域网模式下默认强制启用访问令牌；未手动指定时自动生成并持久化至 ~/.prun/lan-token。
@@ -269,7 +284,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
           if (originHeader !== null && originAllowed) {
             headers.set('access-control-allow-origin', originHeader)
             headers.set('access-control-allow-methods', 'GET, POST, PATCH, DELETE, OPTIONS')
-            headers.set('access-control-allow-headers', 'content-type, authorization, mcp-session-id, x-prun-default-root')
+            headers.set('access-control-allow-headers', 'content-type, authorization, mcp-session-id, x-prun-default-root, x-prun-mode')
           }
           return new Response(null, { status: 204, headers })
         }
@@ -282,6 +297,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
             lanEnabled: lanRequested,
             lanUrls,
             version: PRUN_VERSION,
+            mode: core.getMode(),
           })
           if (originHeader !== null && originAllowed) {
             response.headers.set('access-control-allow-origin', originHeader)
@@ -305,7 +321,11 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
           // Streamable HTTP MCP 通道
           if (pathname === '/mcp') {
             const defaultRoot = req.headers.get('x-prun-default-root') ?? undefined
-            const mcpServer = createPrunMcpServer({ core, defaultRoot })
+            const requestedMode = (req.headers.get('x-prun-mode') ?? url.searchParams.get('mode') ?? '').trim().toLowerCase()
+            const mcpMode: DaemonMode = requestedMode === 'unattended' || requestedMode === 'standard'
+              ? (requestedMode as DaemonMode)
+              : core.getMode()
+            const mcpServer = createPrunMcpServer({ core, defaultRoot, mode: mcpMode })
             const transport = new WebStandardStreamableHTTPServerTransport({
               sessionIdGenerator: undefined,
               enableJsonResponse: true,
@@ -415,6 +435,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Run
     tokenRequired: token.length > 0,
     lanEnabled: lanRequested,
     lanUrls,
+    mode: core.getMode(),
   }
 
   await mkdir(dirname(core.paths.daemonMeta), { recursive: true })
@@ -473,7 +494,22 @@ async function handleApiRequest(req: Request, url: URL, ctx: ApiContext): Promis
       tokenRequired: ctx.tokenRequired,
       lanEnabled: ctx.lanEnabled,
       lanUrls: ctx.lanUrls,
+      mode: core.getMode(),
     })
+  }
+
+  // 守护进程运行模式查询与热切换（standard / unattended）
+  if (method === 'GET' && path === '/api/mode') {
+    return jsonResponse(200, { ok: true, mode: core.getMode() })
+  }
+  if (method === 'POST' && path === '/api/mode') {
+    const body = await readJsonBody(req)
+    const raw = typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : ''
+    if (raw !== 'standard' && raw !== 'unattended') {
+      throw new RunnerError(400, 'invalid-mode', '无效的运行模式，仅支持 `standard` 或 `unattended`')
+    }
+    const mode = await core.setMode(raw as DaemonMode)
+    return jsonResponse(200, { ok: true, mode })
   }
 
   // 完整状态快照
@@ -546,6 +582,28 @@ async function handleApiRequest(req: Request, url: URL, ctx: ApiContext): Promis
     const workspaces = await core.store.removeWorkspace(root)
     core.runner.emit({ type: 'workspaces:updated', workspaces })
     return jsonResponse(200, { workspaces })
+  }
+
+  // 无项目自由命令启动（无人值守模式 / 自定义直跑服务）
+  if (method === 'POST' && path === '/api/runs/command') {
+    const body = await readJsonBody(req)
+    const run = await core.runner.startCommand({
+      command: typeof body.command === 'string' ? body.command : undefined,
+      argv: Array.isArray(body.argv) ? body.argv.map((item) => String(item)) : undefined,
+      cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
+      name: typeof body.name === 'string' ? body.name : undefined,
+      mode: body.mode === 'oneshot' ? 'oneshot' : 'service',
+      env: body.env !== null && typeof body.env === 'object' && !Array.isArray(body.env)
+        ? (body.env as Record<string, string>)
+        : undefined,
+      envFile: typeof body.envFile === 'string' ? body.envFile : undefined,
+      toolVersions: body.toolVersions !== null && typeof body.toolVersions === 'object' && !Array.isArray(body.toolVersions)
+        ? (body.toolVersions as Record<string, string>)
+        : undefined,
+      waitReady: body.waitReady === true,
+      waitTimeoutSec: typeof body.waitTimeoutSec === 'number' ? body.waitTimeoutSec : undefined,
+    })
+    return jsonResponse(200, { run, overview: await core.runner.buildOverview() })
   }
 
   // 服务运行生命周期

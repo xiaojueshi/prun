@@ -9,8 +9,25 @@
 
 import type { PortOwnerInfo } from '../supervisor/platform.ts'
 
-/** 项目工具链大类（内置 `java` / `frontend`，支持后续适配器任意扩展）。 */
-export type ProjectKind = 'java' | 'frontend' | (string & {})
+/** 守护进程运行模式：`standard`（工作区/项目模式）或 `unattended`（无人值守模式，无项目概念）。 */
+export type DaemonMode = 'standard' | 'unattended'
+
+/** 无项目自由命令运行快照中可安全落盘的启动元数据（不包含敏感环境变量明文）。 */
+export interface PersistedAdHocSpec {
+  /** 原始 Shell 命令字符串（若以命令字符串启动）。 */
+  readonly command?: string
+  /** 原始参数向量（若以直起 `argv` 启动）。 */
+  readonly argv?: readonly string[]
+  /** 可选 `.env` 文件路径。 */
+  readonly envFile?: string
+  /** 可选运行环境版本覆盖。 */
+  readonly toolVersions?: Readonly<Record<string, string>>
+  /** 传入的自定义环境变量键名列表（仅用于展示，不落盘值）。 */
+  readonly envKeys?: readonly string[]
+}
+
+/** 项目工具链大类（内置 `java` / `frontend` / `command`，支持后续适配器任意扩展）。 */
+export type ProjectKind = 'java' | 'frontend' | 'command' | (string & {})
 
 /** 项目角色分类（`monorepo` 替代原版前端 `workspace`，避免与顶层 `Workspace` 重名）。 */
 export type ProjectRole = 'service' | 'library' | 'aggregator' | 'monorepo' | 'broken'
@@ -327,6 +344,10 @@ export interface RunSnapshot {
   readonly leftover: boolean
   readonly logFile: string | null
   readonly persisted: boolean
+  /** 是否为无项目自由命令启动的运行实例（无人值守模式 / `startCommand`）。 */
+  readonly adHoc?: boolean
+  /** 无项目运行的可安全落盘启动规格（供停止后重启或再启动复用）。 */
+  readonly launchSpec?: PersistedAdHocSpec
 }
 
 /** 单条工具链命令可用性探测结果。 */
@@ -403,4 +424,5 @@ export type PrunEvent =
   | { readonly type: 'workspaces:updated'; readonly workspaces: readonly WorkspaceRecord[] }
   | { readonly type: 'orchestrations:updated'; readonly root: string }
   | { readonly type: 'tools:updated'; readonly dir: string }
+  | { readonly type: 'mode:updated'; readonly mode: DaemonMode }
   | { readonly type: 'heartbeat'; readonly now: number }
